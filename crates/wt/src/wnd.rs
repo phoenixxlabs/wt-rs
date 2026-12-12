@@ -742,6 +742,7 @@ impl App {
                 pixelSize: D2D_SIZE_U { width: w.max(1.0) as u32, height: h.max(1.0) as u32 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
+            self.renderer.share_window_factory();
             let Ok(hrt) = self.renderer.d2d.CreateHwndRenderTarget(&props, &hprops) else { return false };
             let Ok(rt) = hrt.cast::<ID2D1RenderTarget>() else { return false };
             let Ok(t) = Target::new(rt) else { return false };
@@ -1199,7 +1200,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     // The D2D factory can retain the D3D device after the last
                                     // target is released. Retire it only for dormant windows.
                                     if let Ok(factory) = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
-                                        app.renderer.d2d = factory;
+                                        app.renderer.d2d = Rc::new(factory);
                                     }
                                 }
                                 crate::memtrim::maybe_trim();

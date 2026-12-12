@@ -1,5 +1,119 @@
 # Windows x64 memory measurements
 
+## Extended stress run against f6fad18
+
+These results measure the additional savings over the first round of changes
+documented below. Windows 11 Pro build 26300, x64 release, idle working-set
+trimming disabled. Values are private committed MiB. Resident pages, dedicated
+GPU memory and allocations in other processes are separate measurements.
+
+### Where the memory goes
+
+| Stage | Baseline | Updated |
+| --- | ---: | ---: |
+| One hidden terminal before painting | 3.0 | 3.0 |
+| One painted 120 × 30 window | 65.4 | 65.7 |
+| Eight painted windows in one process | 248.2 | 112.4 |
+| Eight hidden windows after inactivity | 172.2 | 59.4 |
+| Eight windows after resuming paint | 184.4 | 75.3 |
+| After closing seven windows in cycle three | 221.4 | 110.6 |
+
+This is one matched pair of hidden-window runs on the host. Repeated
+paint, close, and reopen cycles left the updated process at 113.0 MiB
+with eight targets in cycle three. Direct2D now shares its factory on
+the UI thread while keeping a distinct render target for each window.
+The eight-window sample dropped from 302 to 57 threads and 1,549 to 513
+handles. The first painted window still costs about 63 MiB above the
+unpainted host. This delta includes driver, render targets, font and UI
+initialisation. It is not a measurement of dedicated GPU memory.
+The driver can keep allocations after windows close.
+
+In a separate unpainted test with eight cmd.exe shells, the host used
+4.7 MiB and descendants used 53.9 MiB. The host reached 5.8 MiB after
+two floods of 100,000 lines into one pane. Full history stayed enabled.
+Software rendering remains optional. In the 240 × 60 comparison it used
+33.1 MiB after painting but took 62.5 ms to build a dense colour frame
+versus 24.2 ms in a GPU run. Timing varies with CPU load and drivers.
+The final GPU run used 58.4 MiB after painting and 11.9 MiB after the
+hidden window went idle. Resuming paint brought it to 48.9 MiB.
+
+### Emulator workloads
+
+Median of three fresh processes per build on the host. All nonempty text
+tests retain 20,000 history rows per pane. Each run also searches, selects,
+resizes the first pane five times, then clears history. The peak column is
+sampled every 5 ms through resize and may miss short spikes.
+
+| Workload | Before | After | Peak before / after |
+| --- | ---: | ---: | ---: |
+| 32 panes of fixed-format logs | 116.40 | 30.38 | 120.49 / 33.96 |
+| Eight panes of coloured logs | 45.55 | 9.11 | 47.20 / 9.99 |
+| Eight plain histories | 30.09 | 9.10 | 32.66 / 11.36 |
+| Dense repeated colour gradient | 72.54 | 3.16 | 75.81 / 11.89 |
+| Dense gradient with changing backgrounds | 72.51 | 16.24 | 75.79 / 42.71 |
+| 180,000 distinct hyperlinks | 65.33 | 16.53 | 66.11 / 17.99 |
+| 210,000 combining sequences | 28.87 | 9.03 | 29.89 / 10.24 |
+| Unicode and emoji | 8.55 | 3.58 | 10.57 / 5.08 |
+| Wrapped CJK | 7.41 | 5.54 | 9.28 / 8.63 |
+| 64 idle models | 10.18 | 10.18 | — |
+| After deleting 80 eight-frame Kitty animations | 164.55 | 1.84 | — |
+
+The Windows 11 Enterprise Sandbox run on build 26100 reproduced the
+32-pane reduction from 116.02 to 29.95 MiB and the deleted-animation
+reduction from 164.18 to 1.43 MiB. All 36 digest and search records in
+the 12 unchanged text workloads matched on both systems. Two workloads
+intentionally differ. The old tables filled up and returned only 0 valid
+links and 3,550 valid combined glyphs among the last 20,029 rows. The
+updated build returned all 20,029 in each test.
+
+The 32-pane median fill fell from 830 to 707 ms. Link ingestion rose
+from 290 to 302 ms. After clear, the 32-pane process fell to 5.02 MiB.
+Some small workloads retain more heap pages after clear, including
+continuous output at 3.72 versus 1.82 MiB.
+
+### Live Rust allocations
+
+The separate heap example counts requested allocation sizes and drops
+the grids separately from other model state. It excludes allocator slack,
+thread stacks, Windows libraries, the renderer and shells. Its timing is
+not comparable with the uninstrumented runs.
+
+* Across 12 rounds of 32 × 22,000 lines (8,448,000 total), the last full
+  models held 27.61 MiB, of which 27.53 MiB was grid storage. The first
+  full models held the same amount to two decimal places. Between rounds
+  the live models used 3.19 MiB. After destruction the counter returned
+  to the starting level.
+* Similar ASCII records share an immutable template with at most eight
+  changed bytes stored inline. The template never references a previous
+  template. Unrelated text uses independent storage. Eight histories of
+  random ASCII used 22.14 MiB of grid allocations versus 25.40 MiB before.
+* The link workload used 2.68 MiB for the grid and 7.68 MiB for other
+  model allocations, primarily link strings and their index. Previously
+  non-grid allocations were 56.51 MiB. Both screens and the current link
+  are traced before unused table entries are recycled.
+* Explicit image deletion now frees unused animation frames. Cached
+  render bitmaps hold weak references to their source and expire on the
+  next paint after deletion. Live animations still require their frames.
+
+### Repeat the extended tests
+
+Use an isolated target directory and Python with psutil. To compare old
+code, copy the same two examples into the old checkout before building.
+The window comparison also needs the same selftest instrumentation.
+
+```powershell
+cargo build --release --locked -p wt-term --examples
+.\scripts\build-release.ps1
+python scripts/stress-memory.py target/release/examples/stress.exe
+python scripts/stress-memory.py target/release/examples/heap.exe fleet random links
+python scripts/stress-windows.py target/release/wt.exe
+python scripts/stress-windows.py target/release/wt.exe --mode flood
+python scripts/stress-windows.py target/release/wt.exe --mode frame
+python scripts/stress-windows.py target/release/wt.exe --mode frame --cpu
+```
+
+## First optimisation round
+
 The largest avoidable allocation was scrollback. Even a short line used
 28 bytes per terminal cell across the entire width. At 120 columns and
 20,000 rows, that is about 64 MiB per pane before row and allocator overhead.

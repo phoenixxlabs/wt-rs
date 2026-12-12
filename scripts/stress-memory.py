@@ -61,6 +61,7 @@ if __name__ == "__main__":
             "continuous",
             "multi",
             "idle",
+            "images", "glyphs", "repeat", "logs", "dense", "rainbow", "links", "fleet",
         ],
     )
     args = parser.parse_args()

@@ -155,7 +155,7 @@ pub struct FontMetrics {
 }
 
 pub struct Renderer {
-    pub d2d: ID2D1Factory,
+    pub d2d: std::rc::Rc<ID2D1Factory>,
     pub dw: IDWriteFactory,
     regular: IDWriteTextFormat,
     bold: IDWriteTextFormat,
@@ -175,7 +175,7 @@ pub struct Renderer {
     /// Decoded background images, per render target (a bitmap belongs to the target that made it).
     bg_cache: std::cell::RefCell<std::collections::HashMap<(usize, String), Option<ID2D1Bitmap>>>,
     /// Sixel pictures as GPU/CPU bitmaps, by (render target, picture id).
-    img_cache: std::cell::RefCell<std::collections::HashMap<(usize, u64), ID2D1Bitmap>>,
+    img_cache: std::cell::RefCell<std::collections::HashMap<(usize, u64), CachedPicture>>,
     /// Text layouts for non-ASCII graphemes (CJK, emoji, accents), by (text, style, width). Building a
     /// layout runs font fallback and colour-glyph lookup, far too slow to redo for every cell of every frame.
     layout_cache: std::cell::RefCell<std::collections::HashMap<LayoutKey, IDWriteTextLayout>>,
@@ -239,6 +239,11 @@ fn needs_shaping(c: u16) -> bool {
     )
 }
 
+struct CachedPicture {
+    bitmap: ID2D1Bitmap,
+    source: std::sync::Weak<Vec<u8>>,
+}
+
 /// (UTF-16 text, style bits, width bits)
 type LayoutKey = (Vec<u16>, u8, u32);
 /// (render target, UTF-16 text, style bits, width bits, foreground RGB)
@@ -279,7 +284,24 @@ pub struct FontSpec {
     pub line_height: f32,
 }
 
+// HWND targets on the same UI thread can share one Direct3D device. A
+// dormant window must not keep the driver alive after the last active target.
+thread_local! {
+    static ACTIVE_FACTORY: std::cell::RefCell<std::rc::Weak<ID2D1Factory>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+}
+
 impl Renderer {
+    pub fn share_window_factory(&mut self) {
+        ACTIVE_FACTORY.with(|slot| {
+            let mut weak = slot.borrow_mut();
+            if let Some(active) = weak.upgrade() {
+                self.d2d = active;
+            } else {
+                *weak = std::rc::Rc::downgrade(&self.d2d);
+            }
+        });
+    }
+
     pub fn new(dpi: f32, font: &FontSpec) -> windows::core::Result<Renderer> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -305,7 +327,7 @@ impl Renderer {
             let no_ligatures = Self::typography(&dw, font.ligatures);
             let fast = Self::build_fast(&dw, font, dpi, &metrics);
             Ok(Renderer {
-                d2d,
+                d2d: std::rc::Rc::new(d2d),
                 dw,
                 regular,
                 bold,
@@ -630,6 +652,11 @@ impl Renderer {
         }
     }
 
+    // Run even on the frame after the last picture or its entire pane is deleted.
+    pub fn prune_pictures(&self) {
+        self.img_cache.borrow_mut().retain(|_, image| image.source.strong_count() != 0);
+    }
+
     /// Sixel pictures that are on screen, at their cells.
     fn draw_images(&self, t: &Target, term: &Terminal, ox: f32, oy: f32) {
         let m = &self.metrics;
@@ -680,12 +707,12 @@ impl Renderer {
                 };
                 match bmp {
                     Ok(b) => {
-                        e.insert(b);
+                        e.insert(CachedPicture { bitmap: b, source: std::sync::Arc::downgrade(&img.rgba) });
                     }
                     Err(_) => continue,
                 }
             }
-            let Some(bmp) = cache.get(&key) else { continue };
+            let Some(CachedPicture { bitmap: bmp, .. }) = cache.get(&key) else { continue };
             let x = (ox + pi.col as f32 * m.cell_w).round();
             let y = (oy + ry as f32 * m.cell_h).round();
             let (sw, sh) = pi.crop.map_or((img.width as f32, img.height as f32), |c| (c.2 as f32, c.3 as f32));

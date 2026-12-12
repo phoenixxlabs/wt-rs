@@ -4,10 +4,10 @@
 //! entries. History is packed as rows leave the screen, never during a paint.
 
 use crate::cell::*;
-use std::{borrow::Cow, collections::VecDeque};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
 /// Metadata for a contiguous range of cells, including the exact grapheme and link ids.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Run {
     end: usize,
     comb: u32,
@@ -15,10 +15,17 @@ struct Run {
     style: Style,
 }
 
-#[derive(Clone)]
-struct Extras {
-    runs: Box<[Run]>,
-    widths: Box<[u8]>,
+#[derive(Clone, PartialEq, Eq)]
+enum Extras {
+    Styled { runs: Box<[Run]>, widths: Box<[u8]> },
+    // True-colour output often varies only the foreground on every cell.
+    Gradient { style: Style, colors: Box<[Color]> },
+}
+
+/// A complete, immutable reference line, never a chain of deltas.
+struct Template {
+    text: Box<str>,
+    extras: Option<Arc<Extras>>,
 }
 
 /// Live cells stay directly addressable. A history line stores one scalar per
@@ -27,7 +34,8 @@ struct Extras {
 #[derive(Clone)]
 enum Line {
     Full(Row),
-    Packed { text: Box<str>, extras: Option<Box<Extras>>, wrapped: bool },
+    Shared { base: Arc<Template>, patch: [u8; 8], offset: u16, len: u8, wrapped: bool },
+    Packed { text: Box<str>, extras: Option<Arc<Extras>>, wrapped: bool },
 }
 impl Line {
     fn live(&self) -> &Row {
@@ -39,15 +47,33 @@ impl Line {
         row
     }
     fn read(&self, cols: usize) -> Cow<'_, Row> {
-        let Self::Packed { text, extras, wrapped } = self else { return Cow::Borrowed(self.live()) };
+        let (text, extras, wrapped) = match self {
+            Self::Full(row) => return Cow::Borrowed(row),
+            Self::Packed { text, extras, wrapped } => (text, extras, wrapped),
+            Self::Shared { base, wrapped, .. } => (&base.text, &base.extras, wrapped),
+        };
         let mut row = Row::new(cols);
         row.wrapped = *wrapped;
         for (cell, ch) in row.cells.iter_mut().zip(text.chars()) {
             cell.ch = ch;
         }
-        let Some(Extras { runs, widths }) = extras.as_deref() else { return Cow::Owned(row) };
+        if let Self::Shared { patch, offset, len, .. } = self {
+            for (cell, &byte) in row.cells[*offset as usize..].iter_mut().zip(&patch[..*len as usize]) {
+                cell.ch = byte as char;
+            }
+        }
+        let (runs, widths) = match extras.as_deref() {
+            None => return Cow::Owned(row),
+            Some(Extras::Gradient { style, colors }) => {
+                for (cell, &fg) in row.cells.iter_mut().zip(colors.iter()) {
+                    cell.style = Style { fg, ..*style };
+                }
+                return Cow::Owned(row);
+            }
+            Some(Extras::Styled { runs, widths }) => (runs, widths),
+        };
         let mut start = 0;
-        for r in runs {
+        for r in runs.iter() {
             for cell in &mut row.cells[start..r.end] {
                 cell.style = r.style;
                 cell.comb = r.comb;
@@ -66,8 +92,46 @@ impl Line {
         }
     }
 
+    fn extras(&self) -> Option<&Arc<Extras>> {
+        match self {
+            Self::Packed { extras, .. } => extras.as_ref(),
+            Self::Shared { base, .. } => base.extras.as_ref(),
+            _ => None,
+        }
+    }
+
+    // Similar fixed-width log records need only an inline patch. Require ASCII
+    // so byte offsets are cell offsets. Unrelated rows keep the regular format.
+    fn encode(text: String, extras: Option<Arc<Extras>>, wrapped: bool, previous: Option<&Line>) -> Self {
+        let plain = |text: String, extras| Self::Packed { text: text.into_boxed_str(), extras, wrapped };
+        if !(10..=u16::MAX as usize).contains(&text.len()) || !text.is_ascii() {
+            return plain(text, extras);
+        }
+        let prev = match previous {
+            Some(Self::Packed { text: s, .. }) if s.is_ascii() => s,
+            Some(Self::Shared { base, .. }) => &base.text,
+            _ => return plain(text, extras),
+        };
+        if prev.len() != text.len() || previous.and_then(Line::extras) != extras.as_ref() {
+            return plain(text, extras);
+        }
+        let mut patch = [0u8; 8];
+        let offset = prev.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(text.len());
+        let end = (offset + patch.len()).min(text.len());
+        if prev.as_bytes()[end..] != text.as_bytes()[end..] {
+            return plain(text, extras);
+        }
+        if let Some(Self::Shared { base, .. }) = previous {
+            let len = end - offset;
+            patch[..len].copy_from_slice(&text.as_bytes()[offset..end]);
+            Self::Shared { base: Arc::clone(base), patch, offset: offset as u16, len: len as u8, wrapped }
+        } else {
+            Self::Shared { base: Arc::new(Template { text: text.into_boxed_str(), extras }), patch, offset: 0, len: 0, wrapped }
+        }
+    }
+
     /// Return the previous allocation to reuse for the incoming blank line.
-    fn pack(&mut self) -> Option<Row> {
+    fn pack(&mut self, previous: Option<&Line>) -> Option<Row> {
         let Self::Full(row) = self else { return None };
         let len = row.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
         let mut text = String::with_capacity(len);
@@ -76,6 +140,7 @@ impl Line {
         // runs so alternating wide/spacer cells don't require one run per cell.
         let mut widths = Vec::new();
         let mut last = Cell::default();
+        let mut gradient = None;
         for (i, mut c) in row.cells[..len].iter().copied().enumerate() {
             text.push(c.ch);
             let flags = (c.style.attrs.0 >> 13) as u8;
@@ -88,7 +153,18 @@ impl Line {
             }
             if c.style != last.style || c.link != last.link || c.comb != last.comb {
                 if (runs.len() + 2) * size_of::<Run>() + len >= row.cells.len() * size_of::<Cell>() {
-                    return None;
+                    let cells = &row.cells[..len];
+                    let style = Style { fg: Color::Default, ..cells[0].style };
+                    if cells.iter().any(|c| c.comb != 0 || c.link != 0 || Style { fg: Color::Default, ..c.style } != style) {
+                        return None;
+                    }
+                    text.extend(cells[i + 1..].iter().map(|c| c.ch));
+                    let colors = cells.iter().map(|c| c.style.fg).collect::<Box<[_]>>();
+                    if text.len() + colors.len() * size_of::<Color>() + size_of::<Extras>() + 16 >= row.cells.len() * size_of::<Cell>() {
+                        return None;
+                    }
+                    gradient = Some(Extras::Gradient { style, colors });
+                    break;
                 }
                 if i != 0 {
                     runs.push(Run { end: i, style: last.style, link: last.link, comb: last.comb });
@@ -99,15 +175,23 @@ impl Line {
         if last.style != Style::default() || last.comb != 0 || last.link != 0 {
             runs.push(Run { end: len, style: last.style, link: last.link, comb: last.comb });
         }
-        let extras = if widths.is_empty() && runs.is_empty() {
+        let extras = if gradient.is_some() {
+            gradient
+        } else if widths.is_empty() && runs.is_empty() {
             None
         } else {
             if text.len() + widths.len() + runs.len() * size_of::<Run>() + size_of::<Extras>() >= row.cells.len() * size_of::<Cell>() {
                 return None;
             }
-            Some(Box::new(Extras { widths: widths.into_boxed_slice(), runs: runs.into_boxed_slice() }))
+            Some(Extras::Styled { widths: widths.into_boxed_slice(), runs: runs.into_boxed_slice() })
         };
-        let packed = Self::Packed { text: text.into_boxed_str(), extras, wrapped: row.wrapped };
+        // Adjacent log lines often have the same formatting even when text changes.
+        // Share immutable data only. No global pool can outlive its rows.
+        let extras = extras.map(|e| match previous.and_then(Line::extras) {
+            Some(prev) if **prev == e => Arc::clone(prev),
+            _ => Arc::new(e),
+        });
+        let packed = Self::encode(text, extras, row.wrapped, previous);
         let Self::Full(row) = std::mem::replace(self, packed) else { unreachable!() };
         Some(row)
     }
@@ -121,6 +205,14 @@ pub struct Grid {
     pub max_scrollback: usize,
     /// Number of rows ever dropped from the front; gives rows a stable id: `base + index`.
     pub base: u64,
+}
+
+// Avoid doubling a nearly full deque for the final few rows of history.
+fn push_bounded(lines: &mut VecDeque<Line>, line: Line, limit: usize) {
+    if lines.len() == lines.capacity() && limit > lines.len() && limit < lines.len().saturating_mul(2) {
+        lines.reserve_exact(limit - lines.len());
+    }
+    lines.push_back(line);
 }
 
 impl Grid {
@@ -155,6 +247,13 @@ impl Grid {
         self.lines.get(index).map(|line| line.read(self.cols))
     }
 
+    fn pack_at(&mut self, i: usize) -> Option<Row> {
+        let mut line = std::mem::replace(&mut self.lines[i], Line::Full(Row::new(0)));
+        let recycled = line.pack(i.checked_sub(1).map(|j| &self.lines[j]));
+        self.lines[i] = line;
+        recycled
+    }
+
     pub(crate) fn trim_scrollback(&mut self) -> usize {
         let mut dropped = 0;
         while self.lines.len() > self.rows + self.max_scrollback {
@@ -175,14 +274,19 @@ impl Grid {
         if top == 0 && bottom == self.rows - 1 && keep_history && self.max_scrollback > 0 {
             for _ in 0..n {
                 let top = self.screen_top();
-                let next = if let Some(mut row) = self.lines[top].pack() {
+                let next = if let Some(mut row) = self.pack_at(top) {
                     row.cells.fill(Cell::blank(blank.style));
                     row.wrapped = false;
                     row
                 } else {
                     Row::blank_with(self.cols, blank.style)
                 };
-                self.lines.push_back(Line::Full(next));
+                let limit = self.rows.saturating_add(self.max_scrollback);
+                if self.lines.len() == limit {
+                    self.lines.pop_front();
+                    self.base += 1;
+                }
+                push_bounded(&mut self.lines, Line::Full(next), limit);
             }
             let _ = self.trim_scrollback();
             return n;
@@ -205,13 +309,47 @@ impl Grid {
         }
     }
 
+    /// Trace table IDs in place. Never expand packed rows just to collect unused entries.
+    pub(crate) fn mark_ids(&self, links: &mut [bool], glyphs: &mut [bool]) {
+        let mut mark = |link: u32, comb: u32| {
+            if let Some(slot) = links.get_mut(link as usize) {
+                *slot = true;
+            }
+            if let Some(slot) = glyphs.get_mut(comb as usize) {
+                *slot = true;
+            }
+        };
+        for line in &self.lines {
+            match line {
+                Line::Full(row) => {
+                    for c in &row.cells {
+                        mark(c.link, c.comb);
+                    }
+                }
+                _ => {
+                    if let Some(Extras::Styled { runs, .. }) = line.extras().map(Arc::as_ref) {
+                        for r in runs.iter() {
+                            mark(r.link, r.comb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn clear_scrollback(&mut self) {
         let keep = self.rows;
         while self.lines.len() > keep {
             self.lines.pop_front();
             self.base += 1;
         }
-        self.lines.shrink_to_fit();
+        // Shrinking a large Windows heap block in place can leave most of it
+        // committed. Move only the live rows and release the entire history block.
+        if self.lines.capacity() > keep {
+            let mut screen = VecDeque::with_capacity(keep);
+            screen.extend(self.lines.drain(..));
+            self.lines = screen;
+        }
     }
 
     /// Resize without reflow (alternate screen).
@@ -284,7 +422,7 @@ impl Grid {
             self.rows = rows;
             let top = self.lines.len() - rows;
             for i in old_top..top {
-                self.lines[i].pack();
+                self.pack_at(i);
             }
             let y = cursor_abs.saturating_sub(top);
             self.trim_scrollback_after_resize();
@@ -396,14 +534,14 @@ fn emit(out: &mut Reflow, cur: &mut Row, cols: usize) {
         }
     }
     let mut line = Line::Full(std::mem::replace(cur, Row::new(0)));
-    *cur = if let Some(mut buf) = line.pack() {
+    *cur = if let Some(mut buf) = line.pack(out.lines.back()) {
         buf.cells.fill(Cell::default());
         buf.wrapped = false;
         buf
     } else {
         Row::new(cols)
     };
-    out.lines.push_back(line);
+    push_bounded(&mut out.lines, line, out.limit);
 }
 
 #[cfg(test)]
@@ -429,11 +567,48 @@ mod tests {
             row.cells[234].style.bg = Color::Indexed(6);
             row.cells[239].style.attrs = Attrs(Attrs::WRAP_PAD);
             let mut line = Line::Full(row.clone());
-            assert_eq!(line.pack().is_some(), density != 240);
+            assert_eq!(line.pack(None).is_some(), density != 240);
             let restored = line.read(240);
             assert_eq!(restored.cells, row.cells);
             assert!(restored.wrapped);
         }
+    }
+
+    #[test]
+    fn shared_template_survives_history_eviction_and_restores_exact_bytes() {
+        let mut g = Grid::new(1, 80, 127);
+        for i in 0..10000 {
+            let text = format!("job {i:08} completed");
+            for (j, c) in text.chars().enumerate() {
+                g.row_mut(0).cells[j] = Cell { ch: c, link: 4, ..Cell::default() };
+            }
+            g.scroll_up(0, 0, 1, Cell::default(), true);
+        }
+        assert_eq!(g.lines.capacity(), 128);
+        assert!(matches!(g.lines[0], Line::Shared { .. }));
+        for i in 0..127 {
+            let r = g.line(i).unwrap();
+            let text: String = r.cells.iter().map(|c| c.ch).collect();
+            assert_eq!(text.trim_end(), format!("job {:08} completed", 9873 + i));
+            assert_eq!(r.cells[0].link, 4);
+        }
+        g.resize_reflow(128, 80, (0, 0, false));
+        assert_eq!(g.row(126).cells[11].ch, '9');
+    }
+
+    #[test]
+    fn dense_foregrounds_roundtrip_and_keep_background_and_attributes() {
+        let mut row = Row::new(180);
+        for (i, c) in row.cells.iter_mut().enumerate() {
+            c.ch = 'X';
+            c.style.fg = Color::Rgb(i as u8, 5, 7);
+            c.style.bg = Color::Indexed(40);
+            c.style.attrs = Attrs(Attrs::UNDERLINE);
+        }
+        let mut line = Line::Full(row.clone());
+        assert!(line.pack(None).is_some());
+        assert!(matches!(line.extras().map(Arc::as_ref), Some(Extras::Gradient { .. })));
+        assert_eq!(line.read(180).cells, row.cells);
     }
 
     #[test]

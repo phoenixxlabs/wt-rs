@@ -147,6 +147,7 @@ impl App {
     }
 
     pub fn draw_all(&self, t: &Target) {
+        self.renderer.prune_pictures();
         let ch = self.chrome();
         let alpha = self.settings.bg_alpha(self.settings.window_opacity);
         t.alpha.set(alpha);

@@ -552,3 +552,38 @@ fn alternate_screen_is_lazy_and_preserves_primary_writes() {
     t.advance(b"\x1b[?47h");
     assert!(t.view_row(0).is_blank());
 }
+
+#[test]
+fn deleted_kitty_frames_follow_last_placement_and_replacement() {
+    let mut t = kitty_term();
+    let base = b"\x1b_Ga=T,f=24,s=2,v=1,i=4,p=1,q=2;/wAAAP8A\x1b\\";
+    let frame = b"\x1b_Ga=f,i=4,f=24,s=1,v=1,q=2;AAD/\x1b\\";
+    t.advance(base);
+    t.advance(frame);
+    t.advance(b"\x1b_Ga=p,i=4,p=2,q=2\x1b\\");
+    t.advance(b"\x1b_Ga=d,d=I,i=4,p=1\x1b\\");
+    assert_eq!(t.anims[&4].frames.len(), 2);
+    t.advance(b"\x1b_Ga=d,d=I,i=4,p=2\x1b\\");
+    assert!(t.anims.is_empty());
+    t.advance(base);
+    t.advance(frame);
+    t.advance(base);
+    assert!(t.anims.is_empty());
+}
+
+#[test]
+fn table_collection_keeps_saved_primary_and_current_link() {
+    let mut t = term(3, 40);
+    t.advance(b"\x1b]8;;https://example.org/original\x1b\\e\xcc\x81\x1b]8;;\x1b\\\r\nsecond\r\nthird\r\n\x1b[?1049h");
+    for i in 0..9000 {
+        t.advance(format!("\x1b]8;;https://example.org/{i}\x1b\\x\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
+    assert!(t.links.len() < 5000);
+    t.advance(b"\x1b[?1049l");
+    let row = t.row_by_id(t.id_range().0).unwrap();
+    assert_eq!(t.link_of(&row.cells[0]).unwrap().uri, "https://example.org/original");
+    assert_eq!(t.grapheme(&row.cells[0]), Some("e\u{301}"));
+    drop(row);
+    t.advance(b"\x1b]8;;https://example.org/current\x1b\\\x1b[3Jz");
+    assert_eq!(t.link_of(&t.grid().row(t.cy).cells[0]).unwrap().uri, "https://example.org/current");
+}

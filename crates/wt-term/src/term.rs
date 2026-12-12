@@ -4,6 +4,7 @@ use crate::cell::*;
 use crate::color::*;
 use crate::grid::Grid;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use unicode_width::UnicodeWidthChar;
 use wt_vt::{Params, Parser, Perform};
 
@@ -106,7 +107,7 @@ pub enum ProgressState {
     Warning,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Hyperlink {
     pub id: String,
     pub uri: String,
@@ -204,7 +205,12 @@ pub struct Terminal {
     pub graphemes: Vec<String>,
     grapheme_index: HashMap<String, u32>,
     pub links: Vec<Hyperlink>,
-    link_index: HashMap<(String, String), u32>,
+    // Store each URL only in links. A collision bucket is resolved against the
+    // original strings, so two distinct hyperlinks can never alias.
+    link_index: HashMap<u64, Vec<u32>>,
+    free_links: Vec<u32>,
+    free_graphemes: Vec<u32>,
+    until_collection: usize,
 
     /// How many rows the view is scrolled back from the bottom.
     pub display_offset: usize,
@@ -295,6 +301,9 @@ impl Terminal {
             grapheme_index: HashMap::new(),
             links: Vec::new(),
             link_index: HashMap::new(),
+            free_links: Vec::new(),
+            free_graphemes: Vec::new(),
+            until_collection: 4096,
             display_offset: 0,
             responses: Vec::new(),
             bell: false,
@@ -648,11 +657,17 @@ impl Terminal {
             return;
         }
         if id != 0 {
+            // A new transmission replaces the old animation as well as its base.
+            self.anims.remove(&id);
             self.kitty_store.retain(|(i, _)| *i != id);
             self.kitty_store.push((id, img.clone()));
             let mut total: usize = self.kitty_store.iter().map(|(_, i)| i.rgba.len()).sum();
             while total > MAX_IMAGE_BYTES && self.kitty_store.len() > 1 {
-                total -= self.kitty_store.remove(0).1.rgba.len();
+                let (evicted, image) = self.kitty_store.remove(0);
+                total -= image.rgba.len();
+                if !self.images.iter().any(|p| p.kid == evicted) {
+                    self.anims.remove(&evicted);
+                }
             }
         }
         if cmd.action == 'T' {
@@ -851,9 +866,11 @@ impl Terminal {
         if free {
             match kind {
                 'a' => self.kitty_store.retain(|(sid, _)| self.images.iter().any(|i| i.kid == *sid)),
-                'i' => self.kitty_store.retain(|(sid, _)| *sid != id || self.images.iter().any(|i| i.kid == id)),
+                'i' | 'p' => self.kitty_store.retain(|(sid, _)| *sid != id || self.images.iter().any(|i| i.kid == id)),
                 _ => {}
             }
+            // Uppercase deletes release image data only when no placement still uses it.
+            self.anims.retain(|sid, _| self.kitty_store.iter().any(|(i, _)| i == sid) || self.images.iter().any(|p| p.kid == *sid));
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -911,16 +928,69 @@ impl Terminal {
         self.responses.extend_from_slice(s.as_bytes());
     }
 
+    /// Retain both screens, including the saved primary behind a full-screen app.
+    /// Reuse vacant slots without renumbering any IDs still held by live rows.
+    fn collect_tables(&mut self) {
+        if self.links.is_empty() && self.graphemes.is_empty() {
+            return;
+        }
+        let mut links = vec![false; self.links.len() + 1];
+        let mut glyphs = vec![false; self.graphemes.len() + 1];
+        self.main.mark_ids(&mut links, &mut glyphs);
+        self.alt.mark_ids(&mut links, &mut glyphs);
+        links[self.cur_link as usize] = true;
+        self.link_index.retain(|_, bucket| {
+            bucket.retain(|id| links[*id as usize]);
+            !bucket.is_empty()
+        });
+        self.grapheme_index.retain(|_, id| glyphs[*id as usize]);
+        fn sweep<T: Default>(values: &mut Vec<T>, used: &[bool], vacant: &mut Vec<u32>) {
+            values.truncate(used.iter().rposition(|&live| live).unwrap_or(0));
+            vacant.clear();
+            for (i, v) in values.iter_mut().enumerate().rev() {
+                if !used[i + 1] {
+                    *v = T::default();
+                    vacant.push((i + 1) as u32);
+                }
+            }
+            if values.capacity() > values.len().saturating_mul(3) {
+                values.shrink_to_fit();
+            }
+        }
+        sweep(&mut self.links, &links, &mut self.free_links);
+        sweep(&mut self.graphemes, &glyphs, &mut self.free_graphemes);
+        if self.link_index.capacity() > self.link_index.len() * 3 {
+            self.link_index.shrink_to_fit();
+        }
+        if self.grapheme_index.capacity() > self.grapheme_index.len() * 3 {
+            self.grapheme_index.shrink_to_fit();
+        }
+        self.until_collection = 4096.max((self.link_index.len() + self.grapheme_index.len()) / 4);
+    }
+
+    fn new_table_entry(&mut self) {
+        if self.until_collection == 0 {
+            self.collect_tables();
+        }
+        self.until_collection = self.until_collection.saturating_sub(1);
+    }
+
     fn intern_grapheme(&mut self, s: String) -> u32 {
         if let Some(&i) = self.grapheme_index.get(&s) {
             return i;
         }
-        if self.graphemes.len() > 200_000 {
+        self.new_table_entry();
+        if self.free_graphemes.is_empty() && self.graphemes.len() > 200_000 {
             // Prevent unbounded growth from hostile output.
             return 0;
         }
-        self.graphemes.push(s.clone());
-        let id = self.graphemes.len() as u32;
+        let id = if let Some(slot) = self.free_graphemes.pop() {
+            self.graphemes[slot as usize - 1] = s.clone();
+            slot
+        } else {
+            self.graphemes.push(s.clone());
+            self.graphemes.len() as u32
+        };
         self.grapheme_index.insert(s, id);
         id
     }
@@ -930,18 +1000,30 @@ impl Terminal {
             self.cur_link = 0;
             return;
         }
-        let key = (id.to_string(), uri.to_string());
-        if let Some(&i) = self.link_index.get(&key) {
-            self.cur_link = i;
-            return;
+        let key = self.link_index.hasher().hash_one((id, uri));
+        if let Some(bucket) = self.link_index.get(&key) {
+            for &i in bucket {
+                let link = &self.links[i as usize - 1];
+                if link.id == id && link.uri == uri {
+                    self.cur_link = i;
+                    return;
+                }
+            }
         }
-        if self.links.len() > 100_000 {
+        self.new_table_entry();
+        if self.free_links.is_empty() && self.links.len() > 100_000 {
             self.cur_link = 0;
             return;
         }
-        self.links.push(Hyperlink { id: id.to_string(), uri: uri.to_string() });
-        let i = self.links.len() as u32;
-        self.link_index.insert(key, i);
+        let value = Hyperlink { id: id.to_string(), uri: uri.to_string() };
+        let i = if let Some(slot) = self.free_links.pop() {
+            self.links[slot as usize - 1] = value;
+            slot
+        } else {
+            self.links.push(value);
+            self.links.len() as u32
+        };
+        self.link_index.entry(key).or_default().push(i);
         self.cur_link = i;
     }
 
@@ -1932,6 +2014,7 @@ impl Perform for Terminal {
                     3 if !self.in_alt => {
                         self.images.retain(|i| i.alt);
                         self.main.clear_scrollback();
+                        self.collect_tables();
                         self.display_offset = 0;
                     }
                     _ => {}

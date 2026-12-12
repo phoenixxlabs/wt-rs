@@ -1535,6 +1535,10 @@ fn stage(name: &str) {
     spin(1500);
     let (ws, pv, pk) = mem();
     out!("{name:<44} WS {ws:7.1} MB   private {pv:7.1} MB   peak WS {pk:7.1} MB");
+    // Let an external process sample the full process tree before the next stage.
+    if std::env::var_os("WT_RS_BENCH_SAMPLE").is_some() {
+        spin(150);
+    }
 }
 
 // Close while the PTY worker threads are still alive. Waiting for thread-local
@@ -1559,6 +1563,47 @@ pub fn run_mem(flood_file: Option<String>, hold_ms: u64) -> Result<(), String> {
     let hwnd = crate::wnd::init(cli, false, (settings, vec![])).ok_or("init failed")?;
     out!("pid {}  bundled OpenConsole: {}", std::process::id(), wt_conpty::using_bundled_conpty());
     stage("1 tab, idle (cmd.exe)");
+    if std::env::var_os("WT_RS_BENCH_WINDOWS").is_some() {
+        use crate::wnd::{init, with_app_of};
+        use windows::Win32::Foundation::LPARAM;
+        let paint = |h| with_app_of(h, |app| app.bench_frames(4)).flatten().ok_or("paint failed");
+        for cycle in 1..=3 {
+            let mut windows = vec![hwnd];
+            paint(hwnd)?;
+            crate::memtrim::touch();
+            stage(&format!("cycle {cycle}: one painted window"));
+            for _ in 1..8 {
+                let mut settings = Settings::default();
+                settings.finalize();
+                let cli = crate::wnd::Cli { profile: Some("Command Prompt".into()), cols: Some(120), rows: Some(30), ..Default::default() };
+                let other = init(cli, false, (settings, vec![])).ok_or("window creation failed")?;
+                windows.push(other);
+                crate::memtrim::touch();
+                paint(other)?;
+            }
+            stage(&format!("cycle {cycle}: eight painted windows"));
+            if cycle == 1 {
+                spin(9000);
+                stage("eight dormant windows");
+                let start = std::time::Instant::now();
+                for &h in &windows {
+                    paint(h)?;
+                }
+                out!("resume all: {} ms", start.elapsed().as_millis());
+                stage("eight resumed windows");
+            }
+            for &h in &windows[1..] {
+                unsafe {
+                    SendMessageW(h, WM_CLOSE, None, Some(LPARAM(1)));
+                }
+            }
+            if crate::wnd::windows().len() != 1 {
+                return Err("extra windows did not close".into());
+            }
+            stage(&format!("cycle {cycle}: closed seven"));
+        }
+        return close_benchmark(hwnd);
+    }
     let act = |f: &dyn Fn(&mut App)| {
         crate::wnd::APP.with(|a| {
             if let Some(app) = a.borrow_mut().as_mut() {

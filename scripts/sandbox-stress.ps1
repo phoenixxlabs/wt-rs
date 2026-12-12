@@ -9,7 +9,7 @@ Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumbe
 foreach ($build in 'before','after') {
     $exe = Join-Path $root "$build.exe"
     Copy-Item "C:\WtStressBin\$build.exe" $exe
-    $lines = foreach ($case in 'short','plain','colour','unicode','wrap','continuous','multi','idle') {
+    $lines = foreach ($case in 'short','plain','colour','unicode','wrap','continuous','multi','idle','images','glyphs','repeat','logs','dense','rainbow','links','fleet') {
         $info = [Diagnostics.ProcessStartInfo]::new($exe,$case)
         $info.RedirectStandardOutput = $true
         $info.UseShellExecute = $false

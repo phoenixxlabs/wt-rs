@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Share graphics resources across windows and compact repetitive and densely coloured history.
+- Reclaim expired links, combining sequences and deleted Kitty animation frames.
 - Check for updates on request from the new-tab menu or command palette.
 - Remove local build paths from release packages and previews.
 
