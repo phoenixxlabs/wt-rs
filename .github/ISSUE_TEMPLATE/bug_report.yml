@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a terminal, shell or installer that behaves unexpectedly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use invented paths and sample data. Leave out history, environment dumps and credentials.
+        Send security reports privately using the security policy.
+  - type: input
+    id: version
+    attributes:
+      label: wt-rs version and architecture
+      description: Choose About in the new-tab menu or give the commit ID.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and display language
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How did you run it?
+      options:
+        - Tab or pane
+        - Windows ConPTY
+        - Default terminal handoff
+        - Installer or update
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Smallest reproducible example
+      description: Include setup steps and switches that affect the result.
+      render: bat
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behaviour
+      description: Where relevant, include shell, console backend and expected terminal output.
+    validations:
+      required: true

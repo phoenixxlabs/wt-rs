@@ -1,0 +1,16 @@
+[package]
+name = "wt-conpty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wt-condrv = { path = "../wt-condrv" }
+
+[dev-dependencies]
+wt-term = { path = "../wt-term" }
+
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation","Win32_System_Console","Win32_System_Threading","Win32_System_Pipes","Win32_Security","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_JobObjects","Win32_System_LibraryLoader","Win32_System_Environment"]

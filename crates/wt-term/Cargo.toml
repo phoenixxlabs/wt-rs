@@ -1,0 +1,12 @@
+[package]
+name = "wt-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wt-vt = { path = "../wt-vt" }
+unicode-width = "0.2"
+miniz_oxide = "0.9.1"
+png = "0.18.1"

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security concern privately
+    url: https://github.com/phoenixxlabs/wt-rs/security/policy
+    about: Follow the private reporting instructions in SECURITY.md.

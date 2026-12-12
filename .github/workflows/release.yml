@@ -1,0 +1,27 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+    with:
+      tag: ${{ github.ref_name }}
+  draft:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download tested package and prepare draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name wt-rs-windows --dir .
+          if ($LASTEXITCODE) { throw 'Download failed.' }
+          $assets = @(Get-Item dist/*.zip | ForEach-Object FullName)
+          if ($assets.Count -ne 2) { throw 'Expected terminal and Azure add-on archives.' }
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes @assets dist/wt-rs-setup.exe dist/SHA256SUMS LICENSE COMMERCIAL-LICENSE.md
