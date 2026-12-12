@@ -100,9 +100,7 @@ impl Terminal {
 
     pub fn row_text(&self, row: &Row, c0: usize, c1: usize) -> String {
         let mut s = String::new();
-        let last = c1.min(row.cells.len().saturating_sub(1));
-        for i in c0..=last {
-            let c = &row.cells[i];
+        for c in row.cells.iter().take(c1.saturating_add(1)).skip(c0) {
             if c.style.attrs.has(Attrs::SPACER) || c.style.attrs.has(Attrs::WRAP_PAD) {
                 continue;
             }

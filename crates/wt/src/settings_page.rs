@@ -1153,12 +1153,8 @@ impl App {
             );
             // the 16 palette colours as a strip
             let sw = ((r.w - 150.0 * s - 16.0 * s) / 16.0).min(14.0 * s);
-            for k in 0..16 {
-                t.rounded(
-                    Rect::new(r.x + 16.0 * s + k as f32 * (sw + 1.5 * s), r.y + 44.0 * s, sw, 16.0 * s),
-                    2.0 * s,
-                    color(theme.ansi[k]),
-                );
+            for (k, &swatch) in theme.ansi.iter().enumerate() {
+                t.rounded(Rect::new(r.x + 16.0 * s + k as f32 * (sw + 1.5 * s), r.y + 44.0 * s, sw, 16.0 * s), 2.0 * s, color(swatch));
             }
             let edit_hot = ui.hover == Hot::SchemeEdit(*i);
             self.renderer.text(

@@ -1128,8 +1128,8 @@ impl Terminal {
     }
 
     fn next_tab(&self, x: usize) -> usize {
-        for i in x + 1..self.cols {
-            if self.tabs[i] {
+        for (i, &stop) in self.tabs.iter().enumerate().take(self.cols).skip(x + 1) {
+            if stop {
                 return i;
             }
         }

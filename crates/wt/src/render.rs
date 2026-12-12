@@ -787,8 +787,7 @@ impl Renderer {
             // Resolve per-cell colours once.
             info.clear();
             let mut matches = &o.matches[o.matches.partition_point(|m| m.row < row_id)..];
-            for x in 0..ncols {
-                let cell = &row.cells[x];
+            for (x, cell) in row.cells.iter().take(ncols).enumerate() {
                 let (mut fg, mut bg, mut bg_def) = self.resolve(term, cell, default_fg, default_bg);
                 let selected = o.selection.is_some_and(|s| s.contains(row_id, x));
                 let matched = highlight_at(&mut matches, row_id, x);
