@@ -220,6 +220,13 @@ fn same_drawing(name: &str, cols: usize, rows: usize, steps: &[Step]) {
 }
 
 #[test]
+fn cmd_starts_at_first_prompt_without_diagnostics() {
+    let shot = run(true, 80, 8, "cmd.exe /q /d /k", &[WaitText(r"C:\Windows>")]);
+    assert_eq!(shot.lines, [r"C:\Windows>"]);
+    assert_eq!(shot.cursor, (11, 0));
+}
+
+#[test]
 fn echo_and_history_recall() {
     same("echo+up", 60, 12, &[Send("echo hello\r"), Send("echo second\r"), Send("\x1b[A\x1b[A"), Send("\r")]);
 }

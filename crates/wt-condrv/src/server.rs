@@ -945,6 +945,7 @@ impl Inner {
         st.procs.insert(proc_id, pid);
         st.proc_order.retain(|&p| p != proc_id);
         st.proc_order.push(proc_id);
+        let first = !st.ever_connected;
         st.ever_connected = true;
         // CONSOLE_SERVER_MSG: ApplicationNameLength at 558 (bytes), ApplicationName at 560.
         let info = self.read_extra(req);
@@ -953,6 +954,12 @@ impl Inner {
             let name = String::from_utf16_lossy(&units_le(&info[560..560 + n]));
             debug_log(&format!("connect pid={pid} app={name:?}"));
             if !name.is_empty() {
+                // An empty startup title makes cmd.exe on build 26100 print a
+                // memory error before its first prompt. Seed the API value only.
+                // Later clients must preserve even an explicitly cleared title.
+                if first {
+                    st.title.clone_from(&name);
+                }
                 st.history.for_process(proc_id, &name);
                 st.exes.insert(proc_id, name);
             }
