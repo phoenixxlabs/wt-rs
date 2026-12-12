@@ -20,7 +20,10 @@ struct Snap {
 
 fn example_exe() -> PathBuf {
     let me = std::env::current_exe().unwrap();
-    let profile = me.parent().unwrap().parent().unwrap().to_path_buf();
+    // Cargo can nest test binaries under build/<crate>/<hash>/out.
+    // Examples still live directly under the profile directory.
+    let profile =
+        me.ancestors().find(|p| p.ends_with("release") || p.ends_with("debug")).unwrap_or_else(|| me.parent().unwrap().parent().unwrap());
     let exe = profile.join("examples").join("altbuf.exe");
     if !exe.exists() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
