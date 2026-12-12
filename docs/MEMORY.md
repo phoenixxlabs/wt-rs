@@ -1,5 +1,84 @@
 # Windows x64 memory measurements
 
+## Large screens and live Find against 4e1ed96
+
+The baseline and updated Windows x64 release builds used the same workload
+drivers with working-set trimming disabled. Each emulator case ran in its
+own process. These are single-run private committed MiB, excluding shells
+and GPU memory. The model cases have no windows, renderers or child processes.
+
+| Workload | Windows 11 host before / after | Enterprise Sandbox before / after |
+| --- | ---: | ---: |
+| 64 idle models, 160 x 30 | 10.17 / 1.58 | 9.79 / 1.18 |
+| 128 idle models, 320 x 90 | 109.18 / 3.00 | 108.77 / 2.60 |
+| 128 models after resizing with a prompt and alternate status screen | 250.30 / 6.44 | 250.16 / 6.05 |
+| 32 models with 20,000 history rows each | 30.38 / 26.80 | 29.96 / 26.41 |
+| Wrapped wide text | 5.01 / 3.68 | 5.04 / 3.25 |
+| 180,000 unique links through one model | 16.32 / 16.61 | 16.01 / 15.92 |
+
+Each screen shares untouched rows until their first write. Populated rows
+still hold full cells. The history deque now stores live row buffers by
+pointer, keeping each x64 slot within 32 bytes. Up to eight prior rows can
+supply matching immutable formatting or text. A row never references a
+chain of earlier edits. Unique links still need individual destinations.
+
+All 42 digest and search records from 17 scenarios matched within each
+environment. The digest covers cells, wraps, row range and cursor state
+before and after resizing. The separate link and combining tests retained
+all 20,029 expected values each. Deleted animations left zero entries.
+
+Median fill times in milliseconds from four alternating runs per build
+were 698 / 650 for 32 histories, 97 / 94 for plain text, 299 / 295 for
+links, 93.5 / 95 for Unicode, 137 / 132 for changing colours and 88 / 82 for
+wrapped lines. Small differences can vary under load.
+
+### Five million lines with Find open
+
+The hidden Windows terminal fed 200 batches of 25,000 lines directly to the
+emulator. Each batch mixed ANSI styles, unique OSC 8 links, CJK, emoji,
+combining marks and long ASCII records. Each search had to return 20,000
+hits. The renderer painted four frames after each search. Median values
+across batches on build 26300 follow. Drawing and presenting are timed
+separately. This measures the terminal, excluding shell and PTY throughput.
+
+| Measurement | Baseline | Updated |
+| --- | ---: | ---: |
+| Search refresh, ms | 20.64 | 7.55 |
+| CPU draw per frame, ms | 43.19 | 0.59 |
+| EndDraw / present per frame, ms | 2.65 | 2.57 |
+| Private MiB while active | 81.11 | 76.59 |
+
+Find reuses result and scratch buffers. Eligible ASCII rows are read directly
+from history. Complex rows still use the full grapheme and column mapping.
+The renderer locates each row in the sorted results and advances through
+overlapping hits once as it paints.
+
+A separate 2,000-batch run with the updated build processed 50 million
+lines and painted 8,000 measured frames. Private memory sampled after
+each batch ranged from 75.71 to 78.05 MiB. The first 100 batches had a
+median of 76.46 MiB and the final 100 had a median of 76.91 MiB.
+Sampling can miss transient peaks. This run cannot rule out slower leaks.
+
+### Real shells and the remaining graphics cost
+
+With eight cmd.exe sessions in four tabs, the unpainted process used
+4.8 / 3.7 MiB. The updated shell descendants added 53.88 MiB. Two
+100,000-line floods through one shell left the host at 5.9 / 5.3 MiB
+and both builds retained the full 20,000 history rows.
+
+A separate three-cycle paint test measured 66.0 / 65.9 MiB for the first
+window and 112.6 / 111.2 MiB for eight. The updated process fell to 56.8
+MiB when all eight hidden windows went dormant. Immediately after closing
+seven windows in cycle three it still used 109.7 MiB, versus 108.9 before.
+The shared graphics resources remain a cost while the renderer is active.
+
+To reproduce the mixed test after building the release executable, run
+
+~~~powershell
+$env:WT_RS_BENCH_BATCHES = '200'
+python scripts/stress-windows.py target/release/wt.exe --mode mixed
+~~~
+
 ## Extended stress run against f6fad18
 
 These results measure the additional savings over the first round of changes

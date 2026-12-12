@@ -36,11 +36,13 @@ fn main() {
         "multi" => (120, 25_000, 8),
         "continuous" => (120, 25_000, 1),
         "wrap" => (80, 20_000, 1),
+        "sparse" => (320, 0, 128),
         "idle" => (160, 0, 64),
         _ => panic!("unknown workload: {case}"),
     };
     let start = Instant::now();
-    let mut terms: Vec<_> = (0..panes).map(|_| Terminal::new(30, cols, 20_000, Theme::default())).collect();
+    let mut terms: Vec<_> =
+        (0..panes).map(|_| Terminal::new(if case == "sparse" { 90 } else { 30 }, cols, 20_000, Theme::default())).collect();
     sample("allocated", start);
     let start = Instant::now();
     if case == "images" {
@@ -109,6 +111,20 @@ fn main() {
         println!("valid {valid} of {}", hi - lo - 1);
     }
     if count == 0 {
+        if case == "sparse" {
+            for t in &mut terms {
+                t.advance(b"user@machine> ");
+                t.resize(100, 360);
+                t.advance(b"\x1b[?1049hstatus");
+                t.resize(96, 340);
+            }
+            sample("dual", start);
+            for t in &mut terms {
+                t.advance(b"\x1b[?1049l");
+            }
+            sample("primary", start);
+        }
+        std::hint::black_box(&terms);
         return;
     }
     let t = &mut terms[0];

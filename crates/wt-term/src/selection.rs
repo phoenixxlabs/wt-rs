@@ -78,6 +78,11 @@ impl Terminal {
     pub fn row_text_with_cols(&self, row: &Row) -> (String, Vec<usize>) {
         let mut s = String::with_capacity(row.cells.len());
         let mut cols = Vec::with_capacity(row.cells.len());
+        self.fill_text(row, &mut s, &mut cols);
+        (s, cols)
+    }
+
+    fn fill_text(&self, row: &Row, s: &mut String, cols: &mut Vec<usize>) {
         for (i, c) in row.cells.iter().enumerate() {
             if c.style.attrs.has(Attrs::SPACER) || c.style.attrs.has(Attrs::WRAP_PAD) {
                 continue;
@@ -91,7 +96,6 @@ impl Terminal {
                 cols.push(i);
             }
         }
-        (s, cols)
     }
 
     pub fn row_text(&self, row: &Row, c0: usize, c1: usize) -> String {
@@ -244,19 +248,37 @@ impl Terminal {
     /// Search all rows for `needle`.
     pub fn find_all(&self, needle: &str, case_sensitive: bool, limit: usize) -> Vec<Match> {
         let mut out = Vec::new();
-        if needle.is_empty() {
-            return out;
+        self.find_into(needle, case_sensitive, limit, &mut out);
+        out
+    }
+
+    /// Replace the results in row and column order, keeping the buffer for live search.
+    pub fn find_into(&self, needle: &str, case_sensitive: bool, limit: usize, out: &mut Vec<Match>) {
+        out.clear();
+        if needle.is_empty() || limit == 0 {
+            out.shrink_to_fit();
+            return;
         }
+        let mut text = String::with_capacity(self.cols);
+        let mut cols = Vec::with_capacity(self.cols);
         let needle_cmp: String = if case_sensitive { needle.to_string() } else { needle.to_lowercase() };
         let (lo, hi) = self.id_range();
         for id in lo..hi {
-            let Some(row) = self.row_by_id(id) else { continue };
-            let (text, cols) = self.row_text_with_cols(&row);
+            text.clear();
+            let ascii = self.grid().ascii_line((id - lo) as usize, &mut text);
+            if !ascii {
+                let Some(row) = self.row_by_id(id) else { continue };
+                cols.clear();
+                self.fill_text(&row, &mut text, &mut cols);
+            }
             if text.trim().is_empty() {
                 continue;
             }
             let hay: String;
-            let hay_ref: &str = if case_sensitive {
+            let hay_ref: &str = if !case_sensitive && text.is_ascii() {
+                text.make_ascii_lowercase();
+                &text
+            } else if case_sensitive {
                 &text
             } else {
                 // to_lowercase can change byte lengths; only use the fast path when lengths agree.
@@ -270,13 +292,40 @@ impl Terminal {
             while let Some(i) = hay_ref[from..].find(&needle_cmp) {
                 let s = from + i;
                 let e = s + needle_cmp.len();
-                out.push(Match { row: id, start: cols[s], end: cols[e - 1] });
+                let col = |i: usize| if ascii { i } else { cols[i] };
+                out.push(Match { row: id, start: col(s), end: col(e - 1) });
                 if out.len() >= limit {
-                    return out;
+                    return;
                 }
                 from = s + needle_cmp.chars().next().map_or(1, |c| c.len_utf8());
             }
         }
-        out
+        if out.capacity() > 4096 && out.len() < out.capacity() / 8 {
+            out.shrink_to_fit();
+        }
+    }
+}
+
+#[test]
+fn compressed_find_matches_restored_cells() {
+    let mut t = Terminal::new(3, 48, 64, crate::Theme::default());
+    for i in 0..100 {
+        t.advance(format!("\x1b[32mINFO\x1b[0m job {i:06} aaa\r\n\u{754c} e\u{301} INFO\r\n").as_bytes());
+    }
+    let (lo, hi) = t.id_range();
+    let mut hits = Vec::new();
+    for query in ["info", "aaa ", "aa", "00009", "e\u{301}", "\u{754c}", "none"] {
+        let mut expected = Vec::new();
+        for row in lo..hi {
+            let (text, cols) = t.row_text_with_cols(&t.row_by_id(row).unwrap());
+            let text = text.to_lowercase();
+            for (i, _) in text.char_indices() {
+                if text[i..].starts_with(query) {
+                    expected.push(Match { row, start: cols[i], end: cols[i + query.len() - 1] });
+                }
+            }
+        }
+        t.find_into(query, false, 1000, &mut hits);
+        assert_eq!(hits, expected);
     }
 }

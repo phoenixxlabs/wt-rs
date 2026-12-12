@@ -413,7 +413,7 @@ impl Pane {
             return;
         }
         let keep = f.current.and_then(|i| f.matches.get(i).copied());
-        f.matches = t.find_all(&f.query, f.case_sensitive, 20_000);
+        t.find_into(&f.query, f.case_sensitive, 20_000, &mut f.matches);
         f.computed_gen = t.generation;
         f.current = match keep {
             Some(k) => f.matches.iter().position(|m| *m == k).or(if f.matches.is_empty() { None } else { Some(f.matches.len() - 1) }),

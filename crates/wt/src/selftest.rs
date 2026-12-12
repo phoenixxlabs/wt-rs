@@ -1563,6 +1563,53 @@ pub fn run_mem(flood_file: Option<String>, hold_ms: u64) -> Result<(), String> {
     let hwnd = crate::wnd::init(cli, false, (settings, vec![])).ok_or("init failed")?;
     out!("pid {}  bundled OpenConsole: {}", std::process::id(), wt_conpty::using_bundled_conpty());
     stage("1 tab, idle (cmd.exe)");
+    if std::env::var_os("WT_RS_BENCH_MIXED").is_some() {
+        crate::wnd::with_app_of(hwnd, |app| -> Result<(), String> {
+            let paint = |app: &mut App, n| app.bench_frames(n).ok_or_else(|| "paint failed".to_string());
+            let frame = paint(app, 3)?;
+            out!("first paint: {frame:?} private {:.2}", mem().1);
+            let term = app.focus_pane().unwrap().term.clone();
+            app.run_action(Action::Find);
+            let count = std::env::var("WT_RS_BENCH_BATCHES").ok().and_then(|x| x.parse::<usize>().ok()).unwrap_or(10);
+            let mut total = Duration::ZERO;
+            for batch in 0..count {
+                {
+                    let mut t = term.lock().unwrap();
+                    for i in 0..25000 {
+                        let n = batch * 25000 + i;
+                        let line = match i % 4 {
+                            0 => format!("\x1b[32mINFO\x1b[0m job {n:08} starting worker /path/to/project\r\n"),
+                            1 => format!("INFO job {n:08} \x1b]8;;https://example.org/{n}\x1b\\build\x1b]8;;\x1b\\\r\n"),
+                            2 => format!("INFO job {n:08} \u{6f22}\u{5b57} \u{1f680} e\u{301} ready\r\n"),
+                            _ => format!("INFO job {n:08} {}\r\n", "abcdef0123456789".repeat(5)),
+                        };
+                        t.advance(line.as_bytes());
+                    }
+                }
+                let start = Instant::now();
+                let p = app.focus_pane_mut().unwrap();
+                p.find.as_mut().unwrap().query = "info".into();
+                p.refresh_find();
+                let elapsed = start.elapsed();
+                total += elapsed;
+                let hits = p.find.as_ref().unwrap().matches.len();
+                if hits != 20000 {
+                    return Err(format!("expected 20000 hits, got {hits}"));
+                }
+                let (draw, present) = paint(app, 4)?;
+                out!(
+                    "mixed batch {batch} search {:.3} draw {draw:.3} present {present:.3} private {:.2}",
+                    elapsed.as_secs_f64() * 1000.0,
+                    mem().1
+                );
+            }
+            out!("search total {} ms", total.as_millis());
+            Ok(())
+        })
+        .ok_or("missing window")??;
+        stage("mixed full history");
+        return close_benchmark(hwnd);
+    }
     if std::env::var_os("WT_RS_BENCH_WINDOWS").is_some() {
         use crate::wnd::{init, with_app_of};
         use windows::Win32::Foundation::LPARAM;

@@ -776,6 +776,7 @@ impl Renderer {
         let sel_bg = Rgb(pal.theme.selection_bg.0, pal.theme.selection_bg.1, pal.theme.selection_bg.2);
         let cursor_pos = if term.display_offset == 0 && term.modes.cursor_visible { Some((term.cx, term.cy)) } else { None };
         let mut run: Vec<u16> = Vec::with_capacity(term.cols + 8);
+        let mut info = Vec::with_capacity(term.cols);
 
         for y in 0..term.rows {
             let row = term.view_row(y);
@@ -784,12 +785,13 @@ impl Renderer {
             let ncols = term.cols.min(row.cells.len());
 
             // Resolve per-cell colours once.
-            let mut info: Vec<(Rgb, Rgb, bool)> = Vec::with_capacity(ncols); // fg, bg, bg_is_default
+            info.clear();
+            let mut matches = &o.matches[o.matches.partition_point(|m| m.row < row_id)..];
             for x in 0..ncols {
                 let cell = &row.cells[x];
                 let (mut fg, mut bg, mut bg_def) = self.resolve(term, cell, default_fg, default_bg);
                 let selected = o.selection.is_some_and(|s| s.contains(row_id, x));
-                let matched = o.matches.iter().any(|mm| mm.row == row_id && x >= mm.start && x <= mm.end);
+                let matched = highlight_at(&mut matches, row_id, x);
                 if matched {
                     let cur = o.current_match.is_some_and(|mm| mm.row == row_id && x >= mm.start && x <= mm.end);
                     bg = if cur { Rgb(0xFF, 0x99, 0x00) } else { Rgb(0xE5, 0xC0, 0x7B) };
@@ -1503,5 +1505,25 @@ mod picture_tests {
         assert_eq!(place_picture((100.0, 50.0), (400.0, 400.0), "none", "left"), (0.0, 175.0, 100.0, 50.0));
         // fill takes the area's shape
         assert_eq!(place_picture((100.0, 50.0), (400.0, 300.0), "fill", "bottomRight"), (0.0, 0.0, 400.0, 300.0));
+    }
+}
+
+// Find results are ordered by row then start column. Advance once per
+// expired interval, including when successive matches overlap.
+fn highlight_at(matches: &mut &[Match], row: u64, x: usize) -> bool {
+    while matches.first().is_some_and(|m| m.row == row && m.end < x) {
+        *matches = &matches[1..];
+    }
+    matches.first().is_some_and(|m| m.row == row && m.start <= x)
+}
+
+#[test]
+fn search_sweep_matches_linear_scan() {
+    let hits = [(1, 2, 4), (1, 3, 6), (1, 8, 8), (3, 0, 9), (3, 4, 6)].map(|(row, start, end)| Match { row, start, end });
+    for row in 0..5 {
+        let mut rest = &hits[hits.partition_point(|m| m.row < row)..];
+        for x in 0..12 {
+            assert_eq!(highlight_at(&mut rest, row, x), hits.iter().any(|m| m.row == row && (m.start..=m.end).contains(&x)));
+        }
     }
 }

@@ -1233,6 +1233,20 @@ impl Terminal {
             Charset::DecGraphics => dec_special(c).unwrap_or(c),
             Charset::Ascii => c,
         };
+        // Printable ASCII in overwrite mode needs just one mutable row lookup.
+        // Leave right-margin, insert and wide-cell repair to the general path.
+        if (' '..='~').contains(&c) && !self.pending_wrap && !self.modes.insert && self.cx + 1 < self.cols {
+            let (x, y) = (self.cx, self.cy);
+            let cell = Cell { ch: c, comb: 0, link: self.cur_link, style: self.pen };
+            let dst = &mut self.grid_mut().row_mut(y).cells[x];
+            if !dst.style.attrs.has(Attrs::WIDE) && !dst.style.attrs.has(Attrs::SPACER) {
+                *dst = cell;
+                self.cx += 1;
+                self.joiner_pending = false;
+                self.last_char = Some(c);
+                return;
+            }
+        }
         let w = match UnicodeWidthChar::width(c) {
             Some(w) => w,
             None => {

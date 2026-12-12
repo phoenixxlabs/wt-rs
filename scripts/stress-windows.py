@@ -8,10 +8,10 @@ import tempfile
 import psutil
 
 
-def run(exe, args, windows=False, cpu=False):
+def run(exe, args, windows=False, cpu=False, mixed=False):
     with tempfile.TemporaryDirectory() as root:
         env = dict(os.environ, APPDATA=root, WT_RS_NO_TRIM="1", WT_RS_BENCH_SAMPLE="1")
-        for name, enabled in (("WT_RS_BENCH_WINDOWS", windows), ("WT_RS_SOFTWARE_RENDER", cpu)):
+        for name, enabled in (("WT_RS_BENCH_MIXED", mixed), ("WT_RS_BENCH_WINDOWS", windows), ("WT_RS_SOFTWARE_RENDER", cpu)):
             env.pop(name, None)
             if enabled:
                 env[name] = "1"
@@ -35,7 +35,7 @@ def run(exe, args, windows=False, cpu=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
-    parser.add_argument("--mode", choices=["windows", "frame", "flood"], default="windows")
+    parser.add_argument("--mode", choices=["windows", "frame", "flood", "mixed"], default="windows")
     parser.add_argument("--cpu", action="store_true")
     options = parser.parse_args()
     path = options.exe.resolve()
@@ -45,5 +45,5 @@ if __name__ == "__main__":
             flood.write_bytes((b"x"*78+b"\r\n") * 100_000)
             run(path, ["--memtest", "--flood", str(flood)], cpu=options.cpu)
     else:
-        multi = options.mode == "windows"
-        run(path, ["--memtest" if multi else "--framebench"], multi, options.cpu)
+        multi = options.mode in ("windows", "mixed")
+        run(path, ["--memtest" if multi else "--framebench"], multi, options.cpu, mixed=options.mode == "mixed")

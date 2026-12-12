@@ -60,7 +60,7 @@ if __name__ == "__main__":
             "wrap",
             "continuous",
             "multi",
-            "idle",
+            "idle", "sparse",
             "images", "glyphs", "repeat", "logs", "dense", "rainbow", "links", "fleet",
         ],
     )

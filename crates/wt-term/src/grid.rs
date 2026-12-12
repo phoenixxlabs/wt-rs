@@ -33,22 +33,30 @@ struct Template {
 /// uses runs for styling. Dense lines can keep their original representation.
 #[derive(Clone)]
 enum Line {
-    Full(Row),
+    Blank(Arc<Row>),
+    // Keep the live buffer off the deque so history slots stay compact.
+    Full(Box<Row>),
     Shared { base: Arc<Template>, patch: [u8; 8], offset: u16, len: u8, wrapped: bool },
     Packed { text: Box<str>, extras: Option<Arc<Extras>>, wrapped: bool },
 }
 impl Line {
     fn live(&self) -> &Row {
+        if let Self::Blank(row) = self {
+            return row;
+        }
         let Self::Full(row) = self else { unreachable!("packed screen row") };
         row
     }
     fn live_mut(&mut self) -> &mut Row {
+        if let Self::Blank(row) = self {
+            *self = Self::Full(Box::new((**row).clone()));
+        }
         let Self::Full(row) = self else { unreachable!("packed screen row") };
         row
     }
     fn read(&self, cols: usize) -> Cow<'_, Row> {
         let (text, extras, wrapped) = match self {
-            Self::Full(row) => return Cow::Borrowed(row),
+            Self::Full(_) | Self::Blank(_) => return Cow::Borrowed(self.live()),
             Self::Packed { text, extras, wrapped } => (text, extras, wrapped),
             Self::Shared { base, wrapped, .. } => (&base.text, &base.extras, wrapped),
         };
@@ -88,7 +96,7 @@ impl Line {
     }
     fn restore(&mut self, cols: usize) {
         if let Cow::Owned(row) = self.read(cols) {
-            *self = Self::Full(row);
+            *self = Self::Full(Box::new(row));
         }
     }
 
@@ -112,7 +120,7 @@ impl Line {
             Some(Self::Shared { base, .. }) => &base.text,
             _ => return plain(text, extras),
         };
-        if prev.len() != text.len() || previous.and_then(Line::extras) != extras.as_ref() {
+        if prev.len() != text.len() {
             return plain(text, extras);
         }
         let mut patch = [0u8; 8];
@@ -130,9 +138,7 @@ impl Line {
         }
     }
 
-    /// Return the previous allocation to reuse for the incoming blank line.
-    fn pack(&mut self, previous: Option<&Line>) -> Option<Row> {
-        let Self::Full(row) = self else { return None };
+    fn pack<'a>(row: &Row, recent: impl Iterator<Item = &'a Line>) -> Option<Self> {
         let len = row.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
         let mut text = String::with_capacity(len);
         let mut runs = Vec::new();
@@ -185,15 +191,24 @@ impl Line {
             }
             Some(Extras::Styled { widths: widths.into_boxed_slice(), runs: runs.into_boxed_slice() })
         };
-        // Adjacent log lines often have the same formatting even when text changes.
-        // Share immutable data only. No global pool can outlive its rows.
-        let extras = extras.map(|e| match previous.and_then(Line::extras) {
-            Some(prev) if **prev == e => Arc::clone(prev),
-            _ => Arc::new(e),
+        // Interleaved logs can share templates too. Bound the lookup cost
+        // and never keep a template alive beyond its last referencing row.
+        let mut shared = None;
+        let previous = recent.take(8).find(|line| {
+            let candidate = match line {
+                Self::Shared { base, .. } => &base.text,
+                Self::Packed { text, .. } => text,
+                _ => return false,
+            };
+            if line.extras().map(Arc::as_ref) != extras.as_ref() {
+                return false;
+            }
+            shared = line.extras();
+            candidate.len() == text.len()
         });
-        let packed = Self::encode(text, extras, row.wrapped, previous);
-        let Self::Full(row) = std::mem::replace(self, packed) else { unreachable!() };
-        Some(row)
+        // Share immutable data only. No global pool can outlive its rows.
+        let extras = extras.map(|e| shared.cloned().unwrap_or_else(|| Arc::new(e)));
+        Some(Self::encode(text, extras, row.wrapped, previous))
     }
 }
 
@@ -218,8 +233,8 @@ fn push_bounded(lines: &mut VecDeque<Line>, line: Line, limit: usize) {
 impl Grid {
     pub fn new(rows: usize, cols: usize, max_scrollback: usize) -> Grid {
         let mut lines = VecDeque::with_capacity(rows);
-        for _ in 0..rows {
-            lines.push_back(Line::Full(Row::new(cols)));
+        if rows > 0 {
+            lines.resize(rows, Line::Blank(Arc::new(Row::new(cols))));
         }
         Grid { lines, rows, cols, max_scrollback, base: 0 }
     }
@@ -232,6 +247,38 @@ impl Grid {
     pub fn scrollback_len(&self) -> usize {
         self.lines.len() - self.rows
     }
+    #[inline]
+    pub(crate) fn ascii_line(&self, index: usize, dst: &mut String) -> bool {
+        let line = &self.lines[index];
+        let text = match line {
+            Line::Packed { text, .. } if text.is_ascii() => text,
+            Line::Shared { base, .. } => &base.text,
+            _ => return false,
+        };
+        match line.extras().map(Arc::as_ref) {
+            None => {}
+            Some(Extras::Styled { widths, runs }) if widths.is_empty() && runs.iter().all(|r| r.comb == 0) => {}
+            _ => return false,
+        }
+        if text.as_bytes().contains(&0) {
+            return false;
+        }
+        if let Line::Shared { offset, patch, len, .. } = line {
+            let i = *offset as usize;
+            let bytes = &patch[..*len as usize];
+            if bytes.contains(&0) {
+                return false;
+            }
+            dst.push_str(&text[..i]);
+            dst.push_str(std::str::from_utf8(bytes).expect("ASCII patch"));
+            dst.push_str(&text[i + bytes.len()..]);
+        } else {
+            dst.push_str(text);
+        }
+        dst.extend(std::iter::repeat_n(' ', self.cols.saturating_sub(text.len())));
+        true
+    }
+
     #[inline]
     pub fn row(&self, y: usize) -> &Row {
         let t = self.screen_top();
@@ -247,11 +294,16 @@ impl Grid {
         self.lines.get(index).map(|line| line.read(self.cols))
     }
 
-    fn pack_at(&mut self, i: usize) -> Option<Row> {
-        let mut line = std::mem::replace(&mut self.lines[i], Line::Full(Row::new(0)));
-        let recycled = line.pack(i.checked_sub(1).map(|j| &self.lines[j]));
-        self.lines[i] = line;
-        recycled
+    fn pack_at(&mut self, i: usize) -> Option<Box<Row>> {
+        let packed = match &self.lines[i] {
+            Line::Full(row) => Line::pack(row, self.lines.range(..i).rev())?,
+            Line::Blank(_) => Line::Packed { text: Box::default(), extras: None, wrapped: false },
+            _ => return None,
+        };
+        match std::mem::replace(&mut self.lines[i], packed) {
+            Line::Full(row) => Some(row),
+            _ => None,
+        }
     }
 
     pub(crate) fn trim_scrollback(&mut self) -> usize {
@@ -279,7 +331,7 @@ impl Grid {
                     row.wrapped = false;
                     row
                 } else {
-                    Row::blank_with(self.cols, blank.style)
+                    Box::new(Row::blank_with(self.cols, blank.style))
                 };
                 let limit = self.rows.saturating_add(self.max_scrollback);
                 if self.lines.len() == limit {
@@ -294,7 +346,7 @@ impl Grid {
         let t = self.screen_top();
         for _ in 0..n {
             self.lines.remove(t + top);
-            self.lines.insert(t + bottom, Line::Full(Row::blank_with(self.cols, blank.style)));
+            self.lines.insert(t + bottom, Line::Full(Box::new(Row::blank_with(self.cols, blank.style))));
         }
         0
     }
@@ -305,7 +357,7 @@ impl Grid {
         let t = self.screen_top();
         for _ in 0..n {
             self.lines.remove(t + bottom);
-            self.lines.insert(t + top, Line::Full(Row::blank_with(self.cols, blank.style)));
+            self.lines.insert(t + top, Line::Full(Box::new(Row::blank_with(self.cols, blank.style))));
         }
     }
 
@@ -352,15 +404,24 @@ impl Grid {
         }
     }
 
+    fn pad_screen(&mut self, count: usize, cols: usize) {
+        if self.lines.len() < count {
+            self.lines.resize(count, Line::Blank(Arc::new(Row::new(cols))));
+        }
+    }
+
     /// Resize without reflow (alternate screen).
     pub fn resize_plain(&mut self, rows: usize, cols: usize) {
+        let blank = Line::Blank(Arc::new(Row::new(cols)));
         for r in self.lines.iter_mut() {
+            if matches!(r, Line::Blank(_)) {
+                *r = blank.clone();
+                continue;
+            }
             r.restore(self.cols);
             r.live_mut().resize_plain(cols);
         }
-        while self.lines.len() < rows {
-            self.lines.push_back(Line::Full(Row::new(cols)));
-        }
+        self.pad_screen(rows, cols);
         // If the screen shrinks, drop from the bottom to keep the top of an alt-screen app.
         while self.lines.len() > rows + self.max_scrollback {
             self.lines.pop_front();
@@ -398,9 +459,7 @@ impl Grid {
             let ncur = output.cursor.unwrap_or_default();
             self.cols = cols;
             self.rows = rows;
-            while self.lines.len() < rows {
-                self.lines.push_back(Line::Full(Row::new(cols)));
-            }
+            self.pad_screen(rows, cols);
             let (cabs, ccol, pend) = ncur;
             let total = self.lines.len();
             let mut top = total - rows;
@@ -409,16 +468,12 @@ impl Grid {
             }
             // Anything below the screen can't be kept.
             self.lines.truncate(top + rows);
-            while self.lines.len() < top + rows {
-                self.lines.push_back(Line::Full(Row::new(cols)));
-            }
+            self.pad_screen(top + rows, cols);
             let y = cabs - top;
             self.trim_scrollback_after_resize();
             (ccol.min(cols - 1), y.min(rows - 1), pend)
         } else {
-            while self.lines.len() < rows {
-                self.lines.push_back(Line::Full(Row::new(cols)));
-            }
+            self.pad_screen(rows, cols);
             self.rows = rows;
             let top = self.lines.len() - rows;
             for i in old_top..top {
@@ -533,13 +588,12 @@ fn emit(out: &mut Reflow, cur: &mut Row, cols: usize) {
             *y -= 1;
         }
     }
-    let mut line = Line::Full(std::mem::replace(cur, Row::new(0)));
-    *cur = if let Some(mut buf) = line.pack(out.lines.back()) {
-        buf.cells.fill(Cell::default());
-        buf.wrapped = false;
-        buf
+    let line = if let Some(packed) = Line::pack(cur, out.lines.iter().rev()) {
+        cur.cells.fill(Cell::default());
+        cur.wrapped = false;
+        packed
     } else {
-        Row::new(cols)
+        Line::Full(Box::new(std::mem::replace(cur, Row::new(cols))))
     };
     push_bounded(&mut out.lines, line, out.limit);
 }
@@ -547,6 +601,24 @@ fn emit(out: &mut Reflow, cur: &mut Row, cols: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_history_slot() {
+        #[cfg(target_pointer_width = "64")]
+        assert!(size_of::<Line>() <= 32);
+    }
+
+    #[test]
+    fn blank_rows_detach_on_write_and_resize() {
+        let mut grid = Grid::new(100, 320, 0);
+        assert!(std::ptr::eq(grid.row(0), grid.row(99)));
+        grid.row_mut(42).cells[1].ch = 'x';
+        grid.resize_plain(120, 340);
+        assert_eq!(grid.row(42).cells[1].ch, 'x');
+        assert!(grid.row(99).is_blank());
+        assert_eq!(grid.row(119).cells.len(), 340);
+        assert!(std::ptr::eq(grid.row(0), grid.row(99)));
+    }
 
     #[test]
     fn roundtrip_exact_metadata_and_trailing_cells() {
@@ -566,8 +638,9 @@ mod tests {
             }
             row.cells[234].style.bg = Color::Indexed(6);
             row.cells[239].style.attrs = Attrs(Attrs::WRAP_PAD);
-            let mut line = Line::Full(row.clone());
-            assert_eq!(line.pack(None).is_some(), density != 240);
+            let packed = Line::pack(&row, std::iter::empty());
+            assert_eq!(packed.is_some(), density != 240);
+            let line = packed.unwrap_or_else(|| Line::Full(Box::new(row.clone())));
             let restored = line.read(240);
             assert_eq!(restored.cells, row.cells);
             assert!(restored.wrapped);
@@ -605,8 +678,7 @@ mod tests {
             c.style.bg = Color::Indexed(40);
             c.style.attrs = Attrs(Attrs::UNDERLINE);
         }
-        let mut line = Line::Full(row.clone());
-        assert!(line.pack(None).is_some());
+        let line = Line::pack(&row, std::iter::empty()).unwrap();
         assert!(matches!(line.extras().map(Arc::as_ref), Some(Extras::Gradient { .. })));
         assert_eq!(line.read(180).cells, row.cells);
     }
