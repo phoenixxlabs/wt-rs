@@ -26,10 +26,14 @@ thread_local! {
     /// Every window of the process with its app, oldest first. They all live on this one thread,
     /// which is what lets a tab (and the consoles behind it) move from one window to another.
     static WINDOWS: RefCell<Vec<(isize, Slot)>> = const { RefCell::new(Vec::new()) };
+    static FPS_FRAMES: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static HUB: Cell<Option<HWND>> = const { Cell::new(None) };
     /// The window whose message is being handled: `with_app` means that one's app.
     static CURRENT: Cell<isize> = const { Cell::new(0) };
     /// A tab being carried around as a window of its own, between mouse down and mouse up.
     static FLOAT: Cell<Option<Float>> = const { Cell::new(None) };
+    pub(crate) static TEST_PEER: Cell<Option<isize>>=const{Cell::new(None)};
+    pub static TEST_INVALIDATIONS: Cell<u32> = const {Cell::new(0)};
     pub static TEST_MODE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -83,6 +87,7 @@ fn current() -> HWND {
 #[derive(Default, Clone)]
 pub struct Cli {
     pub profile: Option<String>,
+    pub restore: Option<String>,
     pub dir: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -103,6 +108,10 @@ impl Cli {
         while i < args.len() {
             match args[i].as_str() {
                 "-Embedding" | "/Embedding" | "--embedding" => cli.embedding = true,
+                "--restore" => {
+                    cli.restore = Some(args.get(i + 1).cloned().unwrap_or_default());
+                    break;
+                }
                 "--handoff-dump" => {
                     cli.dump = args.get(i + 1).cloned();
                     if let Some(d) = &cli.dump {
@@ -167,9 +176,81 @@ struct Float {
 }
 
 const WM_APP_ACTIVATE: u32 = 0x8000 + 20;
+const DROP_PROBE: u32 = WM_APP + 130;
+const DROP_CLEAR: u32 = WM_APP + 131;
+pub(crate) const DROP_OFFER: u32 = WM_APP + 132;
+pub(crate) const DROP_READY: u32 = WM_APP + 133;
+fn drop_point(pt: POINT) -> LPARAM {
+    LPARAM(((pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16)) as isize)
+}
+fn drop_slot(hwnd: HWND, lp: LPARAM) -> Option<usize> {
+    let (x, y) = to_client(hwnd, POINT { x: lo(lp.0), y: hi(lp.0) });
+    with_app_of(hwnd, |a| {
+        if a.quit || a.drag_tab.is_some() || !matches!(a.overlay, Overlay::None) || !a.over_tab_strip(x, y) {
+            return None;
+        }
+        Some(a.drop_index(x, y))
+    })
+    .flatten()
+}
+fn remote_strip(hwnd: HWND, pt: POINT) -> bool {
+    unsafe {
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut name);
+        if n <= 0 || !name[..n as usize].iter().copied().eq("WtRsWindow".encode_utf16()) {
+            return false;
+        }
+        if crate::live::peer_pid(hwnd).is_none() {
+            return false;
+        }
+        let mut result = 0;
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            DROP_PROBE,
+            WPARAM(TEST_MODE.get() as usize),
+            drop_point(pt),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            45,
+            Some(&mut result),
+        );
+        result == 1
+    }
+}
 const TIMER_BLINK: usize = 1;
-const TIMER_SETTINGS: usize = 2;
+const TIMER_SAVE: usize = 10;
+const TIMER_SETTINGS_CHANGED: usize = 11;
+const TIMER_IDLE: usize = 12;
+const TIMER_WORK: usize = 13;
+const TIMER_INSTALL: usize = 14;
+const TIMER_SHELLS: usize = 15;
+pub(crate) const SETTINGS_CHANGED: u32 = WM_APP + 140;
+pub(crate) const WATCH_FAILED: u32 = WM_APP + 141;
+pub(crate) const WORK_DONE: u32 = WM_APP + 142;
+pub(crate) const SHELLS_READY: u32 = WM_APP + 143;
+const INSTALLED: u32 = WM_APP + 144;
+pub(crate) fn post_event(hwnd: isize, msg: u32) {
+    unsafe {
+        let _ = PostMessageW(Some(h(hwnd)), msg, WPARAM(0), LPARAM(0));
+    }
+}
+impl App {
+    pub(crate) fn arm_animation(&mut self) {
+        if !self.animation_timer && !self.hwnd.0.is_null() {
+            self.animation_timer = unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 33, None) != 0 };
+        }
+    }
+
+    pub(crate) fn schedule_save(&self) {
+        if !TEST_MODE.get() && !self.recovery.off && !self.hwnd.0.is_null() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_SAVE, 250, None);
+            }
+        }
+    }
+}
+
 const TIMER_AUTOSCROLL: usize = 3;
+const TIMER_FRAME: usize = 6;
 const TIMER_ANIM: usize = 5;
 const TIMER_HANDOFF_POKE: usize = 9;
 
@@ -329,8 +410,8 @@ fn to_client(hwnd: HWND, pt: POINT) -> (f32, f32) {
     (p.x as f32, p.y as f32)
 }
 
-/// The window whose tab strip is under this point, other than the one being carried. Only this
-/// process's windows are looked at, front to back; the first one under the point decides.
+/// Stop at the first visible window under the carried tab. Never reach through
+/// a covering window to a strip behind it.
 fn find_target(pt: POINT, carried: HWND) -> Option<HWND> {
     let ours = windows();
     let under = |h: HWND| -> Option<bool> {
@@ -343,15 +424,18 @@ fn find_target(pt: POINT, carried: HWND) -> Option<HWND> {
         Some(with_app_of(h, |a| a.over_tab_strip(x, y)).unwrap_or(false))
     };
     if TEST_MODE.with(|t| t.get()) {
+        if let Some(peer) = TEST_PEER.get() {
+            return remote_strip(h(peer), pt).then_some(h(peer));
+        }
         // test windows are never shown, so there is no front or back to go by
         return ours.into_iter().find(|h| *h != carried && under(*h) == Some(true));
     }
     unsafe {
         let mut next = GetTopWindow(None).ok();
         while let Some(h) = next {
-            if h != carried && ours.contains(&h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+            if h != carried && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
                 if let Some(strip) = under(h) {
-                    return strip.then_some(h);
+                    return (if ours.contains(&h) { strip } else { remote_strip(h, pt) }).then_some(h);
                 }
             }
             next = GetWindow(h, GW_HWNDNEXT).ok().filter(|n| !n.0.is_null());
@@ -428,6 +512,12 @@ fn h(v: isize) -> HWND {
 }
 
 fn clear_hint(hwnd: HWND) {
+    if slot_of(hwnd).is_none() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), DROP_CLEAR, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
     with_app_of(hwnd, |a| {
         if a.drop_hint.take().is_some() {
             a.invalidate();
@@ -450,9 +540,9 @@ fn float_move(pt: POINT) {
         set_alpha(h(f.win), carry_alpha(h(f.win), target.is_some()));
     }
     if let Some(t) = target {
-        let (x, _) = to_client(t, pt);
+        let (x, y) = to_client(t, pt);
         with_app_of(t, |a| {
-            let at = a.drop_index(x);
+            let at = a.drop_index(x, y);
             if a.drop_hint != Some(at) {
                 a.drop_hint = Some(at);
                 a.invalidate();
@@ -489,8 +579,25 @@ fn float_end(pt: Option<POINT>, drop: bool) {
         }
         let target = if drop { pt.and_then(|p| find_target(p, win).map(|t| (t, p))) } else { None };
         match target {
+            Some((t, p)) if slot_of(t).is_none() => {
+                let accepted = crate::live::offer_drop(win, t, drop_point(p)).is_ok();
+                clear_hint(t);
+                if accepted {
+                    let _ = ShowWindow(win, SW_HIDE);
+                    let _ = DestroyWindow(win);
+                    if !test {
+                        let _ = SetForegroundWindow(t);
+                    }
+                } else {
+                    with_app_of(win, |a| a.toast("Could not move the tab. Your session is still here."));
+                }
+            }
             Some((t, p)) => {
-                let at = with_app_of(t, |a| a.drop_index(to_client(t, p).0)).unwrap_or(usize::MAX);
+                let at = with_app_of(t, |a| {
+                    let (x, y) = to_client(t, p);
+                    a.drop_index(x, y)
+                })
+                .unwrap_or(usize::MAX);
                 let Some(d) = with_app_of(win, |a| a.take_tab(a.active)).flatten() else { return };
                 let mut d = Some(d);
                 with_app_of(t, |a| a.adopt_tab(d.take().unwrap(), at));
@@ -566,7 +673,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn own_process_only() -> bool {
-    std::env::var_os("WT_RS_OWN_PROCESS").is_some()
+    crate::recovery::disabled() || std::env::var_os("WT_RS_OWN_PROCESS").is_some()
 }
 
 /// The listening window's class. A test has one of its own, so that it can never reach (or be
@@ -582,6 +689,7 @@ fn hub_class() -> Vec<u16> {
         return wide(&format!("WtRsHubPrivate{}", std::process::id()));
     };
     let mut hash = DefaultHasher::new();
+    env!("CARGO_PKG_VERSION").hash(&mut hash);
     path.as_os_str().to_ascii_lowercase().hash(&mut hash);
     wide(&format!("WtRsHub-{:016x}", hash.finish()))
 }
@@ -606,7 +714,7 @@ pub fn create_hub() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let _ = CreateWindowExW(
+        if let Ok(hub) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
             w!(""),
@@ -619,7 +727,9 @@ pub fn create_hub() {
             None,
             Some(hinst.into()),
             None,
-        );
+        ) {
+            HUB.set(Some(hub));
+        }
     }
 }
 
@@ -776,14 +886,18 @@ impl App {
     }
 
     pub fn paint(&mut self) {
+        self.tick_profiles();
         if !self.ensure_target() {
             return;
         }
         let target = self.target.take().unwrap();
         unsafe {
+            let start = std::time::Instant::now();
             target.rt.BeginDraw();
             self.draw_all(&target);
+            let present = std::time::Instant::now();
             let r = target.rt.EndDraw(None, None);
+            FRAME_TIME.set(((present - start).as_micros(), present.elapsed().as_micros()));
             if let Err(e) = r {
                 if e.code() == D2DERR_RECREATE_TARGET {
                     self.release_target();
@@ -796,7 +910,16 @@ impl App {
             let (n, last, t0) = self.fps.get();
             let el = t0.elapsed().as_secs_f32();
             self.fps.set(if el >= 0.5 { (0, (n as f32 / el).round() as u32, std::time::Instant::now()) } else { (n + 1, last, t0) });
-            self.invalidate(); // keep painting: the readout measures what the display pipeline can sustain
+            // Request the next frame only after the queue has had a chance to
+            // deliver due timers. An always-dirty HWND starves WM_TIMER.
+            if !unsafe { IsIconic(self.hwnd).as_bool() } {
+                FPS_FRAMES.with(|q| {
+                    let mut q = q.borrow_mut();
+                    if !q.contains(&self.hwnd) {
+                        q.push(self.hwnd);
+                    }
+                });
+            }
         }
     }
 
@@ -832,6 +955,7 @@ impl App {
         }
         self.width = w;
         self.height = h;
+        self.fit_profile_menu();
         self.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         if let Some(hrt) = &self.rt {
             unsafe {
@@ -879,7 +1003,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ) {
             crate::memtrim::touch();
         }
+        if matches!(
+            msg,
+            WM_MOUSEMOVE | 0x02A3 | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_KEYDOWN | WM_RBUTTONUP | DROP_OFFER | WM_APP_WAKE
+        ) {
+            // Nested loops can receive output while the app is already borrowed.
+            if with_app(App::arm_animation).is_none() && msg == WM_APP_WAKE {
+                SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
+            }
+        }
         match msg {
+            DROP_PROBE | DROP_OFFER => {
+                if msg == DROP_PROBE && wp.0 != TEST_MODE.get() as usize {
+                    return LRESULT(0);
+                }
+                let Some(at) = drop_slot(hwnd, lp) else { return LRESULT(0) };
+                if msg == DROP_PROBE {
+                    with_app(|a| {
+                        if a.drop_hint != Some(at) {
+                            a.drop_hint = Some(at);
+                            a.invalidate();
+                        }
+                    });
+                    return LRESULT(1);
+                }
+                LRESULT(crate::live::accept_drop(h(wp.0 as isize), hwnd, at).is_ok() as isize)
+            }
+            DROP_READY => {
+                crate::live::poll_drop(hwnd);
+                LRESULT(0)
+            }
+            DROP_CLEAR => {
+                with_app(|a| {
+                    if a.drop_hint.take().is_some() {
+                        a.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_NCCALCSIZE if wp.0 != 0 => {
                 let p = lp.0 as *mut NCCALCSIZE_PARAMS;
                 let orig_top = (*p).rgrc[0].top;
@@ -918,6 +1079,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             };
                         }
                     }
+                    if matches!(app.overlay, Overlay::Sessions(_) | Overlay::InlineEdit(_))
+                        || app.profile_layout().is_some_and(|(l, _)| l.panel.contains(x, y))
+                        || app.overlay_rect().is_some_and(|r| r.contains(x, y))
+                        || (matches!(app.overlay, Overlay::Layout { .. }) && app.layout_panel().contains(x, y))
+                    {
+                        return HTCLIENT;
+                    }
                     match app.hit_test(x, y) {
                         Hit::Min => HTMINBUTTON,
                         Hit::Max => HTMAXBUTTON,
@@ -931,6 +1099,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_NCMOUSEMOVE => {
                 let code = wp.0 as u32;
                 with_app(|app| {
+                    // Empty strip space is non-client, so no WM_MOUSEMOVE
+                    // arrives to retire an open submenu when crossing it.
+                    app.close_profiles();
                     let h = button_hit(app, code);
                     if h != app.hover {
                         app.hover = h;
@@ -951,6 +1122,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_NCMOUSELEAVE | 0x02A3 => {
                 with_app(|app| {
+                    app.dismiss_tab_hint();
                     if app.hover != Hit::None {
                         app.hover = Hit::None;
                         app.invalidate();
@@ -960,6 +1132,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_NCLBUTTONDOWN => {
                 let code = wp.0 as u32;
+                // DefWindowProc would start a window move without ever
+                // delivering WM_LBUTTONDOWN to the open context menu.
+                if with_app(App::dismiss_menu) == Some(true) && code == HTCAPTION {
+                    return LRESULT(0);
+                }
                 if matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
                     with_app(|app| {
                         app.pressed = button_hit(app, code);
@@ -995,8 +1172,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_NCRBUTTONUP if wp.0 as u32 == HTCAPTION => {
-                // System menu on right click of the empty title bar.
+            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP if wp.0 as u32 == HTCAPTION => {
+                let mut pt = POINT { x: lo(lp.0), y: hi(lp.0) };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let (x, y) = (pt.x as f32, pt.y as f32);
+                if with_app(|app| {
+                    if !app.empty_strip_at(x, y) {
+                        return false;
+                    }
+                    if msg == WM_NCRBUTTONUP
+                        && matches!(app.overlay, Overlay::None | Overlay::Menu { .. } | Overlay::Find | Overlay::Layout { .. })
+                    {
+                        app.open_strip_menu(x, y);
+                    }
+                    true
+                })
+                .unwrap_or(false)
+                {
+                    return LRESULT(0);
+                }
+                if msg == WM_NCRBUTTONDOWN {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                // System menu on right click of the separate title bar.
                 let menu = GetSystemMenu(hwnd, false);
                 let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, lo(lp.0), hi(lp.0), None, hwnd, None);
                 if cmd.0 != 0 {
@@ -1008,7 +1206,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
-                if with_app(|app| app.paint()).is_none() {
+                if with_app(|app| {
+                    app.flush_output();
+                    app.last_frame = Some(std::time::Instant::now());
+                    app.paint();
+                    if let Some(since) = app.output_since.take() {
+                        OUTPUT_TIME.set(since.elapsed().as_micros());
+                    }
+                })
+                .is_none()
+                {
                     // Re-entered while the app is borrowed: try again shortly.
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -1016,6 +1223,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SIZE | WM_WINDOWPOSCHANGED => {
+                if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                    SetTimer(Some(hwnd), TIMER_IDLE, crate::memtrim::IDLE_TRIM_MS as u32 + 50, None);
+                }
                 if msg == WM_WINDOWPOSCHANGED {
                     let r = DefWindowProcW(hwnd, msg, wp, lp);
                     if with_app(|app| app.on_size_pub()).is_none() {
@@ -1044,6 +1254,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
+                with_app(|a| a.end_rail_drag(false));
                 if floating_from(hwnd) && lp.0 != hwnd.0 as isize {
                     float_end(None, false);
                 }
@@ -1067,7 +1278,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(crate::geom::snap_size(
                         (((*rc).right - (*rc).left) as f32, ((*rc).bottom - (*rc).top) as f32),
                         nc,
-                        (2.0 * pad, a.titlebar_h() + 2.0 * pad),
+                        (a.width - a.content_rect().w + 2.0 * pad, a.height - a.content_rect().h + 2.0 * pad),
                         (m.cell_w, m.cell_h),
                     ))
                 })
@@ -1124,13 +1335,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_APP_WAKE => {
+                // Schedule one frame per visible burst. A second notification
+                // must never reset the deadline while waiting for that frame.
                 with_app(|app| {
-                    app.clear_wakes();
-                    app.process_events();
-                    app.invalidate();
-                })
-                .unwrap_or_else(|| {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                    if app.visible_output() && app.output_since.is_none() && !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                        app.output_since = Some(std::time::Instant::now());
+                        let wait = app.last_frame.map_or(0, |t| 12u128.saturating_sub(t.elapsed().as_millis())) as u32;
+                        if wait == 0 || SetTimer(Some(hwnd), TIMER_FRAME, wait, None) == 0 {
+                            app.invalidate();
+                        }
+                    }
                 });
                 LRESULT(0)
             }
@@ -1160,8 +1374,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_app(|app| app.on_pane_exit(id, code));
                 LRESULT(0)
             }
+            SETTINGS_CHANGED | WORK_DONE | SHELLS_READY | INSTALLED => {
+                let (id, delay) = match msg {
+                    SETTINGS_CHANGED => (TIMER_SETTINGS_CHANGED, 100),
+                    INSTALLED => (TIMER_INSTALL, 10),
+                    SHELLS_READY => (TIMER_SHELLS, 10),
+                    _ => (TIMER_WORK, 10),
+                };
+                SetTimer(Some(hwnd), id, delay, None);
+                LRESULT(0)
+            }
+            WATCH_FAILED => {
+                with_app(|a| a.toast("Settings watcher stopped. Use Reload settings for external edits."));
+                LRESULT(0)
+            }
             WM_TIMER => {
                 match wp.0 {
+                    TIMER_FRAME => {
+                        let _ = KillTimer(Some(hwnd), TIMER_FRAME);
+                        with_app(|app| {
+                            if app.output_since.is_some() {
+                                app.invalidate();
+                            }
+                        });
+                    }
                     TIMER_HANDOFF_POKE => {
                         let _ = KillTimer(Some(hwnd), TIMER_HANDOFF_POKE);
                         // test hook: type into the handed-off console and resize it
@@ -1188,22 +1424,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         });
                     }
-                    TIMER_SETTINGS => {
-                        with_app(|app| {
-                            app.poll_settings();
-                            if app.settings.trim_idle_memory && !app.settings.show_fps {
-                                if app.target.is_some()
-                                    && crate::memtrim::idle_ms() >= crate::memtrim::IDLE_TRIM_MS
-                                    && (IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool())
-                                {
-                                    app.release_target();
-                                    // The D2D factory can retain the D3D device after the last
-                                    // target is released. Retire it only for dormant windows.
-                                    if let Ok(factory) = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
-                                        app.renderer.d2d = Rc::new(factory);
-                                    }
+                    TIMER_SETTINGS_CHANGED | TIMER_SAVE | TIMER_WORK | TIMER_INSTALL | TIMER_SHELLS => {
+                        let _ = KillTimer(Some(hwnd), wp.0);
+                        let result = with_app(|a| {
+                            let flags = match wp.0 {
+                                TIMER_SETTINGS_CHANGED => crate::recovery::SETTINGS,
+                                TIMER_SAVE => crate::recovery::SAVE,
+                                TIMER_INSTALL => crate::recovery::VERSION,
+                                TIMER_SHELLS => {
+                                    a.poll_shells();
+                                    return None;
                                 }
-                                crate::memtrim::maybe_trim();
+                                _ => 0,
+                            };
+                            a.maintenance(flags)
+                        });
+                        match result {
+                            None => {
+                                SetTimer(Some(hwnd), wp.0, 50, None);
+                            }
+                            Some(Some(version)) => {
+                                crate::live::poll(version);
+                            }
+                            _ => {}
+                        }
+                    }
+                    TIMER_IDLE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_IDLE);
+                        with_app(|app| {
+                            if app.settings.trim_idle_memory
+                                && !app.settings.show_fps
+                                && app.target.is_some()
+                                && (IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool())
+                                && std::env::var_os("WT_RS_NO_TRIM").is_none()
+                            {
+                                let remaining = crate::memtrim::IDLE_TRIM_MS.saturating_sub(crate::memtrim::idle_ms());
+                                if remaining != 0 {
+                                    SetTimer(Some(hwnd), TIMER_IDLE, remaining as u32 + 50, None);
+                                    return;
+                                }
+                                app.release_target();
+                                // The D2D factory can retain the D3D device after the last
+                                // target is released. Retire it only for dormant windows.
+                                if let Ok(factory) = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
+                                    app.renderer.d2d = Rc::new(factory);
+                                }
                             }
                         });
                     }
@@ -1215,19 +1480,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         });
                     }
                     TIMER_ANIM => {
+                        crate::live::poll_drop(hwnd);
                         with_app(|app| {
-                            let animating = app.toast.is_some()
-                                || app.panes.values().any(|p| p.term.lock().unwrap().animating())
-                                || app.tabs.iter().any(|t| {
-                                    let mut v = Vec::new();
-                                    t.root.leaves(&mut v);
-                                    v.iter().any(|id| {
-                                        app.panes
-                                            .get(id)
-                                            .is_some_and(|p| p.term.lock().unwrap().progress.0 == wt_term::ProgressState::Indeterminate)
-                                    })
-                                });
-                            if app.expire_toast() || animating {
+                            app.animation_timer = true;
+                            // Hidden windows may never receive WM_PAINT.
+                            let output = app.flush_output();
+                            app.tick_fold(std::time::Instant::now());
+                            app.tick_tab_hint();
+                            app.tick_profiles();
+                            let animating = app.tick_layout()
+                                || app.toast.is_some()
+                                || app
+                                    .rects
+                                    .iter()
+                                    .any(|(id, _)| app.panes.get(id).is_some_and(|p| p.term.try_lock().map_or(true, |t| t.animating())))
+                                || app.panes.values().any(|p| p.last_progress.0 == wt_term::ProgressState::Indeterminate);
+                            let pending = app.pending_fold.is_some()
+                                || matches!(app.tab_hint, Some((_, _, false)))
+                                || matches!(&app.overlay, Overlay::Sessions(p) if p.pending_visit.is_some())
+                                || matches!(&app.overlay, Overlay::Menu { profiles:Some(p), .. } if p.leave.is_some())
+                                || crate::live::pending(hwnd);
+                            if !animating && !pending && !output {
+                                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                                app.animation_timer = false;
+                            }
+                            if app.expire_toast() || animating || output {
                                 app.invalidate();
                             }
                         });
@@ -1336,7 +1613,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 SetCapture(hwnd);
                 let _ = SetFocus(Some(hwnd));
-                with_app(|app| app.on_mouse_down(btn, lo(lp.0) as f32, hi(lp.0) as f32));
+                with_app(|app| {
+                    let (x, y) = (lo(lp.0) as f32, hi(lp.0) as f32);
+                    if msg == WM_LBUTTONDBLCLK && matches!(app.overlay, Overlay::None) && app.hit_test(x, y) == Hit::RailGrip {
+                        app.set_setting(None, "sidebarWidth", "212");
+                        app.layout_click = Some(btn);
+                    } else if msg != WM_LBUTTONDBLCLK || !app.double_click_name(x, y) {
+                        app.on_mouse_down(btn, x, y);
+                    }
+                });
                 if btn == MouseButton::Left {
                     SetTimer(Some(hwnd), TIMER_AUTOSCROLL, 60, None);
                 }
@@ -1387,6 +1672,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CLOSE => {
+                if crate::live::pending(hwnd) {
+                    return LRESULT(0);
+                }
                 let confirmed = lp.0 == 1;
                 let proceed = with_app(|app| {
                     if confirmed || !app.settings.confirm_close_all_tabs {
@@ -1407,13 +1695,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 .unwrap_or(true);
                 if proceed {
                     save_window_state(hwnd);
-                    // the layout to come back to is that of the last window standing
-                    if !TEST_MODE.with(|t| t.get()) && windows().len() <= 1 {
-                        with_app(|a| {
-                            if a.settings.restore_layout {
-                                let _ = crate::session::save_to(&crate::session::default_path(), &a.session());
-                            }
-                        });
+                    if !TEST_MODE.with(|t| t.get()) {
+                        with_app(|a| a.checkpoint(true));
                     }
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1589,6 +1872,7 @@ pub fn dwm_setup(hwnd: HWND) {
 }
 
 pub fn run(cli: Cli) -> i32 {
+    crate::live::watch();
     if cli.embedding {
         return run_embedded(cli);
     }
@@ -1632,14 +1916,145 @@ fn run_embedded(cli: Cli) -> i32 {
     }
 }
 
+// WM_PAINT has priority over WM_TIMER. Give due timers a turn even
+// under continuous output, then schedule any FPS benchmark frames.
+pub(crate) fn after_paint() {
+    unsafe {
+        let mut msg = MSG::default();
+        if PeekMessageW(&mut msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam.0 as i32);
+                return;
+            }
+            DispatchMessageW(&msg);
+        }
+        for hwnd in FPS_FRAMES.take() {
+            if slot_of(hwnd).is_some() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+// A one-shot local trace for intermittent UI stalls. The writer runs
+// off-thread and receives only timing counters, never message payloads.
+fn thread_cpu_us() -> u128 {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let (mut created, mut exited, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u128) << 32) | t.dwLowDateTime as u128;
+    unsafe {
+        if GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user).is_err() {
+            return 0;
+        }
+    }
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+type TimingBatch = ([u128; 9], u32, Vec<(u128, u128)>);
+fn timing_trace() -> Option<std::sync::mpsc::SyncSender<TimingBatch>> {
+    if !crate::live::installed() {
+        return None;
+    }
+    let dir = Settings::config_dir();
+    std::fs::remove_file(dir.join("timing.request")).ok()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TimingBatch>(4);
+    std::thread::Builder::new()
+        .spawn(move || {
+            use std::io::Write;
+            let Ok(mut log) = std::fs::File::create(dir.join("timing.csv")) else { return };
+            let _ = writeln!(log, "unix_s,frames,paint_us,draw_us,present_us,timer_us,wake_us,other_us,slowest_paint_cpu_us,slowest_paint_chrome_us,slowest_paint_panes_us");
+            let Ok(file) = std::fs::File::create(dir.join("frames.csv")) else { return };
+            let mut frames = std::io::BufWriter::new(file);
+            let _ = writeln!(frames, "paint_us,visible_wake_to_paint_end_us");
+            // Keep one day of bounded five-second summaries. Limit the
+            // detailed trace to the original ten minutes.
+            for (max, count, samples) in rx.into_iter().take(17280) {
+                for (paint, output) in samples {
+                    let _ = writeln!(frames, "{paint},{output}");
+                }
+                let _ = frames.flush();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let [a, b, c, d, e, f, cpu, chrome, panes] = max;
+                let _ = writeln!(log, "{now},{count},{a},{b},{c},{d},{e},{f},{cpu},{chrome},{panes}");
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+thread_local! {
+    pub(crate) static DRAW_STAGES: Cell<(u128,u128)> = const { Cell::new((0,0)) };
+    static OUTPUT_TIME: Cell<u128> = const { Cell::new(0) };
+    static FRAME_TIME: Cell<(u128,u128)> = const { Cell::new((0,0)) };
+}
+
 pub fn message_loop() -> i32 {
+    let mut trace = timing_trace();
+    let mut since = std::time::Instant::now();
+    let mut max = [0; 9];
+    let trace_started = since;
+    let mut count = 0;
+    let mut samples = Vec::new();
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
+            if msg.message == WM_PAINT {
+                OUTPUT_TIME.set(0);
+            }
+            let cpu = if msg.message == WM_PAINT && trace.is_some() { thread_cpu_us() } else { 0 };
+            let start = trace.as_ref().map(|_| std::time::Instant::now());
             DispatchMessageW(&msg);
+            if matches!(msg.message, WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYUP | WM_COMMAND | DROP_READY | WM_SETFOCUS | WM_CLOSE) {
+                crate::live::retry_deferred();
+            }
+            if let (Some(start), Some(tx)) = (start, &trace) {
+                let elapsed = start.elapsed().as_micros();
+                let i = match msg.message {
+                    WM_PAINT => {
+                        count += 1;
+                        if trace_started.elapsed().as_secs() < 600 {
+                            samples.push((elapsed, OUTPUT_TIME.take()));
+                        }
+                        let (chrome, panes) = DRAW_STAGES.take();
+                        if elapsed > max[0] {
+                            max[6] = thread_cpu_us().saturating_sub(cpu);
+                            max[7] = chrome;
+                            max[8] = panes;
+                        }
+                        let (draw, present) = FRAME_TIME.take();
+                        max[1] = max[1].max(draw);
+                        max[2] = max[2].max(present);
+                        0
+                    }
+                    WM_TIMER => 3,
+                    WM_APP_WAKE => 4,
+                    _ => 5,
+                };
+                max[i] = max[i].max(elapsed);
+                if since.elapsed().as_secs() >= 5 {
+                    if tx.try_send((max, count, std::mem::take(&mut samples))).is_err() {
+                        trace = None;
+                    }
+                    since = std::time::Instant::now();
+                    count = 0;
+                    max = [0; 9];
+                }
+            }
+            if msg.message == WM_PAINT {
+                after_paint();
+            }
         }
     }
+    // A broker no longer pumps messages and cannot accept new launches.
+    if let Some(hub) = HUB.take() {
+        unsafe {
+            let _ = DestroyWindow(hub);
+        }
+    }
+    crate::live::serve();
+    crate::live::finish_drops();
     msg.wParam.0 as i32
 }
 
@@ -1650,6 +2065,9 @@ pub fn init(cli: Cli, show: bool, loaded: (Settings, Vec<String>)) -> Option<HWN
 
 /// Create a window and its app: the first one, or one more beside those there are.
 pub fn open(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut Extra) -> Option<HWND> {
+    open_inner(cli, show, loaded, extra, false)
+}
+pub fn open_inner(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut Extra, resuming: bool) -> Option<HWND> {
     // a test's windows stay unseen whoever asks for them
     let show = show && (!TEST_MODE.with(|t| t.get()) || WINDOWS.with(|w| w.borrow().is_empty()));
     unsafe {
@@ -1669,7 +2087,13 @@ pub fn open(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut E
     notify.hwnd.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
     let initial_cols = cli.cols.unwrap_or(settings.initial_cols) as f32;
     let initial_rows = cli.rows.unwrap_or(settings.initial_rows) as f32;
-    let pad = settings.padding;
+    let pad = cli
+        .profile
+        .as_deref()
+        .and_then(|name| settings.profile(name))
+        .unwrap_or_else(|| settings.default_profile())
+        .padding
+        .unwrap_or(settings.padding);
     let app = match App::new(hwnd, settings, dpi, notify, warnings.clone()) {
         Ok(a) => a,
         Err(e) => {
@@ -1693,12 +2117,17 @@ pub fn open(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut E
     unsafe {
         let scale = dpi / 96.0;
         let (cw, ch, tb) = with_app(|a| (a.renderer.metrics.cell_w, a.renderer.metrics.cell_h, a.titlebar_h())).unwrap();
-        let client_w = initial_cols * cw + 2.0 * pad * scale;
-        let client_h = tb + initial_rows * ch + 2.0 * pad * scale;
+        let edge = with_app(|a| a.tab_edge().to_owned()).unwrap_or_default();
+        let side = matches!(edge.as_str(), "left" | "right");
+        let pad_px = (pad * scale).round();
+        let client_w = initial_cols * cw
+            + 2.0 * pad_px
+            + if side { with_app(|a| (a.settings.sidebar_width as f32 * scale).round()).unwrap_or_default() } else { 0. };
+        let client_h = tb + initial_rows * ch + 2.0 * pad_px + if edge == "bottom" { (36. * scale).round() } else { 0. };
         let mut rc = RECT { left: 0, top: 0, right: client_w.ceil() as i32, bottom: client_h.ceil() as i32 };
         let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi as u32);
         let outer_w = rc.right - rc.left;
-        let outer_h = client_h.ceil() as i32 + rc.bottom; // no caption: only the bottom border adds height
+        let outer_h = rc.bottom; // no caption: only the bottom border adds height
         let restored = if place.is_some() {
             place.map(|(x, y, w, h)| (x, y, w, h, false))
         } else if cli.cols.is_none() && cli.rows.is_none() {
@@ -1730,23 +2159,47 @@ pub fn open(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut E
         dwm_setup(hwnd);
         DragAcceptFiles(hwnd, true);
         set_blink_timer(hwnd, with_app(|a| a.settings.cursor_blink_rate).unwrap_or(530));
-        SetTimer(Some(hwnd), TIMER_SETTINGS, 1000, None);
-        SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
+        if !TEST_MODE.get() {
+            with_app(|app| {
+                app.watch = crate::watch::Watch::start(hwnd).ok();
+                if app.watch.is_none() {
+                    app.toast("Settings watcher unavailable. Use Reload settings for external edits.");
+                }
+            });
+            if crate::live::installed() {
+                post_event(hwnd.0 as isize, INSTALLED);
+            }
+        }
+        with_app(App::arm_animation);
 
         with_app(|a| {
             a.on_size_pub();
+            a.recovery.off = crate::recovery::disabled() || TEST_MODE.with(|t| t.get()) || cli.dump.is_some();
+            if resuming {
+                return;
+            }
             if let Some(d) = adopt {
                 a.adopt_tab(d, 0);
                 return;
             }
             let wants_session = first
                 && a.settings.restore_layout
+                && a.settings.session_recovery
+                && !a.recovery.off
+                && !cli.embedding
                 && cli.profile.is_none()
                 && cli.dir.is_none()
                 && cli.command.is_none()
                 && !TEST_MODE.with(|t| t.get());
-            let restored =
-                wants_session && crate::session::load_from(&crate::session::default_path()).is_some_and(|s| a.restore_session(&s));
+            let restored = if let Some(id) = &cli.restore {
+                a.recover(id)
+            } else if wants_session {
+                crate::recovery::latest()
+                    .or_else(|| crate::session::load_from(&crate::session::default_path()))
+                    .is_some_and(|s| a.restore_session(&s))
+            } else {
+                false
+            };
             a.handoff_dump = cli.dump.clone().map(std::path::PathBuf::from);
             if a.handoff_dump.is_some() {
                 SetTimer(Some(hwnd), TIMER_HANDOFF_POKE, 1500, None);
@@ -1755,6 +2208,7 @@ pub fn open(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: &mut E
             if !restored && !adopted {
                 a.new_tab(cli.profile.as_deref(), cli.dir.clone(), cli.command.as_deref());
             }
+            a.checkpoint(false);
             if let Some(w) = a.warnings.first().cloned() {
                 a.toast(&w);
             }

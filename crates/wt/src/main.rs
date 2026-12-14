@@ -15,25 +15,31 @@ macro_rules! eout {
 }
 
 mod app;
+mod bar;
 mod clipboard;
 mod defterm;
 mod events;
 mod geom;
+mod groups;
 mod handoff;
 mod input;
 mod layout;
+mod live;
 mod memtrim;
 mod menu;
 mod pane;
+mod recovery;
 mod render;
 mod selftest;
 mod session;
+mod sessions_ui;
 mod settings_page;
 mod shot;
 mod tray;
 mod ui;
 mod update;
 mod util;
+mod watch;
 mod wnd;
 
 fn arg_val(args: &[String], name: &str) -> Option<String> {
@@ -59,6 +65,9 @@ fn main() {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args = args.as_slice();
+    if args == ["--resume-live-v1"] {
+        std::process::exit(live::resume().unwrap_or(1))
+    }
     let has = |flag: &str| terminal_options(args).any(|(key, _)| key == flag);
 
     if let Some(out) = arg_val(args, "--screenshot") {
@@ -120,6 +129,13 @@ fn main() {
         }
         return;
     }
+    if args.first().is_some_and(|s| s == "--selftest-drop") {
+        if let Err(e) = selftest::drop_source(args) {
+            eout!("drop test: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if has("--selftest-window") {
         match selftest::run_window() {
             Ok(report) => {
@@ -149,6 +165,20 @@ fn main() {
     // wt.exe [-p profile] [-d dir] [--cols N] [--rows N] [-- command ...]
     // wt --migrate-wt [--from <settings.json>] [--apply]: what Windows Terminal's set-up comes to
     // here; with --apply it is written into settings.json (the old file is kept beside it).
+    if has("--list-sessions") {
+        match recovery::list() {
+            Ok(list) => {
+                for entry in list {
+                    out!("{}", entry);
+                }
+            }
+            Err(e) => {
+                eout!("Cannot list sessions: {e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if has("--list-profiles") {
         let (settings, _) = wt_config::Settings::load_for_edit();
         for profile in settings.profiles.iter().filter(|p| !p.hidden) {
@@ -188,6 +218,12 @@ fn main() {
         return;
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--restore").filter(|_| has("--restore")) {
+        if i != 0 || args.len() > 2 || args.get(1).is_some_and(|s| s.starts_with("--")) {
+            eout!("Usage: wt.exe --restore [session]");
+            std::process::exit(2)
+        }
+    }
     let cli = wnd::Cli::parse(args);
     // One process holds every window, so that a tab can be dragged from one to another. A start
     // that finds wt-rs already running hands its arguments over and leaves.

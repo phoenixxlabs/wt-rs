@@ -127,7 +127,9 @@ impl App {
             "none" => return ch.fg.blend(ch.frame, 0.55),
             _ => {}
         }
-        let id = self.tabs.get(i).map_or(i as u32, |t| t.id);
+        let id = self.tabs.get(i).map_or(i as u32, |t| {
+            t.group.as_ref().map_or(t.id, |name| name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)))
+        });
         ch.hues[id as usize % ch.hues.len()]
     }
 
@@ -135,18 +137,26 @@ impl App {
         if self.renderer.text_width(s, fmt) <= max_w {
             return s.to_string();
         }
-        let mut chars: Vec<char> = s.chars().collect();
-        while !chars.is_empty() {
-            chars.pop();
-            let cand: String = chars.iter().collect::<String>() + "…";
-            if self.renderer.text_width(&cand, fmt) <= max_w {
-                return cand;
+        // A shell can send a very long title. Measure only logarithmically many
+        // prefixes while keeping the cuts on UTF-8 boundaries.
+        let mut lo = 0;
+        let mut hi = s.len();
+        let mut best = String::new();
+        while lo < hi {
+            let mid = s.floor_char_boundary(lo + (hi - lo) / 2);
+            let candidate = format!("{}\u{2026}", &s[..mid]);
+            if self.renderer.text_width(&candidate, fmt) <= max_w {
+                best = candidate;
+                lo = s.ceil_char_boundary(mid + 1);
+            } else {
+                hi = mid;
             }
         }
-        String::new()
+        best
     }
 
     pub fn draw_all(&self, t: &Target) {
+        let frame_start = std::time::Instant::now();
         self.renderer.prune_pictures();
         let ch = self.chrome();
         let alpha = self.settings.bg_alpha(self.settings.window_opacity);
@@ -163,6 +173,7 @@ impl App {
         if !self.fullscreen {
             self.draw_titlebar(t, &ch);
         }
+        let panes_start = std::time::Instant::now();
         if let Some(tab) = self.tabs.get(self.active) {
             let multi = self.rects.len() > 1;
             for (id, r) in &self.rects {
@@ -223,11 +234,20 @@ impl App {
                 }
             }
         }
+        crate::wnd::DRAW_STAGES.set(((panes_start - frame_start).as_micros(), panes_start.elapsed().as_micros()));
         if self.active_is_settings() {
             self.draw_settings_page(t, &ch);
         }
+        self.draw_rail_grip(t, &ch);
         self.draw_overlays(t, &ch);
-        self.draw_toast(t, &ch);
+        self.draw_group_targets(t, &ch);
+        if !matches!(self.overlay, Overlay::Layout { .. } | Overlay::Menu { .. } | Overlay::Sessions(_)) {
+            self.draw_toast(t, &ch);
+        }
+        if let Some((index, title)) = self.visible_tab_hint() {
+            let tab = self.tab_layout().tabs[index];
+            self.renderer.tab_hint(t, &title, tab, self, &ch);
+        }
         if self.settings.show_fps {
             let s = self.scale();
             let msg = format!("{} fps", self.fps.get().1);
@@ -285,14 +305,66 @@ impl App {
             ch.frame.blend(lead, 0.14).blend(Rgb(255, 255, 255), 0.30)
         };
         t.vgradient_bg(Rect::new(0.0, 0.0, self.width, tb), top, ch.frame);
+        if self.tab_edge() != "top" {
+            let c = self.content_rect();
+            let strip = match self.tab_edge() {
+                "left" => Rect::new(0., c.y, c.x, c.h),
+                "right" => Rect::new(c.w, c.y, self.width - c.w, c.h),
+                _ => Rect::new(0., c.y + c.h, c.w, self.tab_row_h() + self.header_height()),
+            };
+            t.vgradient_bg(strip, top, ch.frame);
+        }
         let radius = 8.0 * s;
         let hidden = self.tabs_hidden();
-        for (i, r) in l.tabs.iter().enumerate().filter(|_| !hidden) {
+        for &(i, r) in &l.headers {
+            let Some(name) = &self.tabs[i].group else { continue };
+            let hue = self.tab_hue(ch, i);
+            let target = self.drag_tab.is_some_and(|d| d.target == Some(GroupDrop::On(self.tabs[i].id)));
+            let count = self.tabs.iter().filter(|tab| tab.group.as_ref() == Some(name)).count();
+            let bg = if target {
+                0.38
+            } else if self.hover == Hit::GroupHeader(i) {
+                0.25
+            } else {
+                0.13
+            };
+            t.rounded(Rect::new(r.x, r.y + 2. * s, (r.w - 2. * s).max(0.), r.h - 4. * s), 6. * s, color_a(hue, bg));
+            let folded = self.folded_at(i);
+            let wide = r.w >= 116. * s;
+            if folded && self.tabs[self.active].group.as_ref() == Some(name) {
+                t.rounded(Rect::new(r.x + 4. * s, r.y + r.h - 4. * s, (r.w - 10. * s).max(1.), 2. * s), s, color(hue));
+            }
+            let arrow = if folded { "\u{E76C}" } else { "\u{E70D}" };
+            self.glyph(t, arrow, Rect::new(r.x, r.y, 20. * s, r.h), hue);
+            if wide {
+                self.glyph(t, "\u{E8B7}", Rect::new(r.x + 17. * s, r.y, 22. * s, r.h), hue);
+                self.renderer.centered(
+                    t,
+                    &count.to_string(),
+                    &self.renderer.ui_small,
+                    Rect::new(r.x + r.w - 33. * s, r.y, 30. * s, r.h),
+                    color(ch.fg),
+                );
+            }
+            let label = self.group_text_rect(r, false);
+            if let Overlay::InlineEdit(e) = &self.overlay {
+                if e.panel.is_none() && matches!(&e.target,NameTarget::Group(old) if old==name) {
+                    self.draw_inline_edit(t, ch, e, label);
+                    continue;
+                }
+            }
+            self.renderer.text(t, &self.fit_text(name, &self.renderer.ui_bold, label.w), &self.renderer.ui_bold, label, color(ch.fg));
+        }
+        for (i, r) in l.tabs.iter().enumerate().filter(|(_, r)| !hidden && r.w > 0.) {
             let active = i == self.active;
             let hovered = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
             let hue = self.tab_hue(ch, i);
             if active {
-                t.rounded(Rect::new(r.x, r.y, r.w, r.h + radius), radius, color_a(ch.base, t.alpha.get()));
+                t.rounded(
+                    Rect::new(r.x, r.y, r.w, if self.tab_edge() == "top" { r.h + radius } else { r.h }),
+                    radius,
+                    color_a(ch.base, t.alpha.get()),
+                );
                 // the tab's own colour washes down from the top edge, then a bright cap with a halo
                 if self.settings.tab_glow {
                     t.push_clip(Rect::new(r.x, r.y, r.w, r.h));
@@ -309,6 +381,12 @@ impl App {
                 let a = if hovered { 0.9 } else { 0.6 };
                 t.rounded(Rect::new(r.x + r.w * 0.28, r.y + 1.0, r.w * 0.44, 2.0 * s), s, color_a(hue, a));
             }
+            let target = self.drag_tab.is_some_and(|d| d.target == Some(GroupDrop::On(self.tabs[i].id)));
+            if target || self.marked.contains(&self.tabs[i].id) {
+                let accent = if target { ch.accent } else { ch.fg };
+                t.rounded(*r, 6. * s, color_a(accent, if target { 0.32 } else { 0.14 }));
+                t.rounded(Rect::new(r.x + 4. * s, r.y + 6. * s, 4. * s, (r.h - 12. * s).max(1.)), 2. * s, color(accent));
+            }
             let show_close = active || hovered;
             let right_pad = if show_close { l.closes[i].w + 10.0 * s } else { 10.0 * s };
             let mut title = self.tab_title(i);
@@ -318,11 +396,22 @@ impl App {
             if self.tabs[i].broadcast {
                 title = format!("⦿ {title}");
             }
-            let max_w = r.w - 14.0 * s - right_pad;
+            let start = r.x + 14. * s;
+            let max_w = (r.w - 14. * s - right_pad).max(0.);
+            let text_y = r.y;
+            if self.vertical_tabs() && self.tabs[i].group.is_some() {
+                t.fill_rect_a(Rect::new(l.plus.x + 3. * s, r.y - 2. * s, 1.5 * s, r.h + 2. * s), hue, 0.52);
+            }
+            if let Overlay::InlineEdit(e) = &self.overlay {
+                if e.panel.is_none() && e.id == self.tabs[i].id && matches!(e.target, NameTarget::Tab) {
+                    self.draw_inline_edit(t, ch, e, self.tab_edit_rect(*r));
+                    continue;
+                }
+            }
             let fitted = self.fit_text(&title, &self.renderer.ui, max_w);
             let any_bell = self.tab_panes(i).iter().any(|id| self.panes.get(id).is_some_and(|p| p.bell));
-            let col = if active { ch.fg } else { ch.fg_dim };
-            self.renderer.text(t, &fitted, &self.renderer.ui, Rect::new(r.x + 14.0 * s, r.y, max_w + 4.0, r.h), color(col));
+            let col = if active || target || self.marked.contains(&self.tabs[i].id) { ch.fg } else { ch.fg_dim };
+            self.renderer.text(t, &fitted, &self.renderer.ui, Rect::new(start, text_y, max_w + 4.0, r.h - (text_y - r.y)), color(col));
             if any_bell && !active {
                 t.rounded(Rect::new(r.x + 5.0 * s, r.y + r.h / 2.0 - 2.5 * s, 5.0 * s, 5.0 * s), 2.5 * s, color(Rgb(0xE8, 0xA0, 0x30)));
             }
@@ -364,26 +453,30 @@ impl App {
                 t.rounded(Rect::new(bar.x + off, bar.y, w, bar.h), s, color(c));
             }
         }
-        if let Some(at) = self.drop_hint {
-            // where a tab dragged in from another window would land
+        if let Some(at) = self.drop_hint.or_else(|| self.drag_tab.and_then(|d| d.slot)) {
             let x = match l.tabs.get(at) {
                 Some(r) if !hidden => r.x,
                 _ if hidden => 8.0 * s,
                 _ => l.tabs.last().map_or(8.0 * s, |r| r.x + r.w),
             };
-            let (y, h) = l.tabs.first().map_or((4.0 * s, tb - 8.0 * s), |r| (r.y + 3.0 * s, r.h - 6.0 * s));
+            let (y, h) = l.tabs.iter().find(|r| r.w > 0.).map_or((4.0 * s, tb - 8.0 * s), |r| (r.y + 3.0 * s, r.h - 6.0 * s));
             let mark = Rgb::from_hex(self.settings.drop_marker_color.trim()).unwrap_or(ch.accent);
-            let bar = Rect::new(x - 1.5 * s, y, 3.0 * s, h);
+            let bar = if self.vertical_tabs() {
+                let y = l.tabs.get(at).map_or_else(|| l.tabs.last().map_or(l.plus.y + l.plus.h, |r| r.y + r.h), |r| r.y);
+                Rect::new(l.plus.x, y - 1.5 * s, self.width - self.content_rect().w - 16. * s, 3. * s)
+            } else {
+                Rect::new(x - 1.5 * s, y, 3.0 * s, h)
+            };
             if self.settings.tab_glow {
                 t.glow(bar, s, mark, 0.5, 7);
             }
             t.rounded(bar, 1.5 * s, color(mark));
         }
-        if hidden || self.separate_tab_row() {
+        if hidden || self.separate_tab_row() || self.tab_edge() != "top" {
             // the title sits in the caption row when the tabs are not there
             let title = self.tab_title(self.active);
             let title = if title.is_empty() { "wt-rs".to_string() } else { title };
-            let w = l.min.x - 28.0 * s;
+            let w = self.groups_button().x - 28.0 * s;
             self.renderer.text(
                 t,
                 &self.fit_text(&title, &self.renderer.ui, w),
@@ -403,6 +496,7 @@ impl App {
             }
             self.glyph(t, glyph, rect, ch.fg);
         }
+        self.draw_layout_button(t, ch);
         // Caption buttons.
         let maxg = if self.maximized { "\u{E923}" } else { "\u{E922}" };
         for (rect, glyph, hit) in [(l.min, "\u{E921}", Hit::Min), (l.max, maxg, Hit::Max), (l.close, "\u{E8BB}", Hit::Close)] {
@@ -429,11 +523,80 @@ impl App {
         }
     }
 
+    pub(crate) fn group_text_rect(&self, r: Rect, directory: bool) -> Rect {
+        let s = self.scale();
+        let (left, right) = if directory {
+            (44., if r.w > 255. * s { 84. } else { 10. })
+        } else if r.w >= 116. * s {
+            (41., 32.)
+        } else {
+            (20., 5.)
+        };
+        Rect::new(r.x + left * s, r.y, (r.w - (left + right) * s).max(0.), r.h)
+    }
+    fn tab_edit_rect(&self, r: Rect) -> Rect {
+        let pad = 6. * self.scale();
+        Rect::new(r.x + pad, r.y, (r.w - 2. * pad).max(0.), r.h)
+    }
+    pub(crate) fn edit_location(&self, e: &crate::groups::InlineEdit) -> Option<Rect> {
+        let tab = matches!(e.target, NameTarget::Tab);
+        if let Some(p) = &e.panel {
+            let layout = p.layout(self);
+            let (_, mut r) = *layout.rows.iter().find(|(i, _)| match p.rows[*i].cmd {
+                Cmd::Group(id, GroupAction::Visit) => tab && id == e.id,
+                Cmd::Group(id, GroupAction::Menu) => !tab && id == e.id,
+                _ => false,
+            })?;
+            if tab && p.query.is_empty() && self.tabs.iter().any(|t| t.id == e.id && t.group.is_some()) {
+                r.x += 26. * self.scale();
+                r.w = (r.w - 26. * self.scale()).max(0.);
+            }
+            Some(self.group_text_rect(r, true))
+        } else if tab {
+            let i = self.tabs.iter().position(|t| t.id == e.id)?;
+            Some(self.tab_edit_rect(self.tab_layout().tabs[i]))
+        } else {
+            self.tab_layout()
+                .headers
+                .iter()
+                .find(|(i, _)| matches!(&e.target,NameTarget::Group(name) if self.tabs[*i].group.as_ref()==Some(name)))
+                .map(|(_, r)| self.group_text_rect(*r, false))
+        }
+    }
+    pub(crate) fn draw_inline_edit(&self, t: &Target, ch: &Chrome, e: &crate::groups::InlineEdit, label: Rect) {
+        let s = self.scale();
+        let h = label.h.min(26. * s);
+        let r = Rect::new(label.x - 2. * s, label.y + (label.h - h) / 2., label.w + 4. * s, h);
+        t.rounded(r, 4. * s, color(ch.base));
+        t.stroke_rounded(r, 4. * s, color(ch.accent), s);
+        let f = &self.renderer;
+        let fmt = &f.ui_bold;
+        let caret = f.text_width(&e.text[..e.cursor], fmt);
+        let width = f.text_width(&e.text, fmt);
+        let dx = if e.selected { 0. } else { (caret + 6. * s - label.w).max(0.) };
+        t.push_clip(label);
+        if e.selected {
+            t.fill_rect_a(Rect::new(label.x, label.y + (label.h - h) / 2. + 2. * s, width + 3. * s, h - 4. * s), ch.accent, 0.45);
+        }
+        f.text(t, &e.text, fmt, Rect::new(label.x + 2. * s - dx, label.y, width + 5. * s, label.h), color(ch.fg));
+        if !e.selected {
+            t.fill_rect(Rect::new(label.x + 2. * s + caret - dx, label.y + (label.h - 15. * s) / 2., 1.5 * s, 15. * s), ch.fg);
+        }
+        t.pop_clip();
+    }
+
     fn draw_overlays(&self, t: &Target, ch: &Chrome) {
         let s = self.scale();
         let fmt = &self.renderer.ui;
         match &self.overlay {
             Overlay::None => {}
+            Overlay::Sessions(p) => p.draw(self, t, ch),
+            Overlay::InlineEdit(e) => {
+                if let Some(p) = &e.panel {
+                    p.draw(self, t, ch);
+                }
+            }
+            Overlay::Layout { sel, opened } => self.draw_layout(t, ch, *sel, *opened),
             Overlay::Find => {
                 let Some(l) = self.find_layout() else { return };
                 let Some(f) = self.focus_pane().and_then(|p| p.find.as_ref()) else { return };
@@ -463,17 +626,30 @@ impl App {
                 self.glyph(t, "\u{E70D}", l.next, ch.fg);
                 self.glyph(t, "\u{E711}", l.close, ch.fg);
             }
-            Overlay::Rename { text, .. } => {
+            Overlay::Rename { text, target, selected, .. } => {
                 let w = (420.0 * s).min(self.width - 20.0);
                 let r = Rect::new((self.width - w) / 2.0, self.titlebar_h() + 18.0 * s, w, 44.0 * s);
                 t.rounded(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), 8.0 * s, color(ch.border));
                 t.rounded(r, 8.0 * s, color(ch.overlay_bg));
-                let label = "Rename tab:";
+                let label = match target {
+                    NameTarget::Session => "Save session",
+                    NameTarget::Tab => "Tab name",
+
+                    NameTarget::Group(_) => "Group name",
+                };
                 let lw = self.renderer.text_width(label, &self.renderer.ui_bold) + 10.0 * s;
                 self.renderer.text(t, label, &self.renderer.ui_bold, Rect::new(r.x + 14.0 * s, r.y, lw, r.h), color(ch.fg_dim));
                 let tx = r.x + 14.0 * s + lw;
-                self.renderer.text(t, text, fmt, Rect::new(tx, r.y, r.w - lw - 28.0 * s, r.h), color(ch.fg));
-                if self.blink_on {
+                let width = (r.w - lw - 28. * s).max(0.);
+                if *selected {
+                    t.rounded(
+                        Rect::new(tx, r.y + 10. * s, self.renderer.text_width(text, fmt).min(width), 24. * s),
+                        3. * s,
+                        color_a(ch.accent, 0.4),
+                    );
+                }
+                self.renderer.text(t, text, fmt, Rect::new(tx, r.y, width, r.h), color(ch.fg));
+                if self.blink_on && !selected {
                     let cx = tx + self.renderer.text_width(text, fmt);
                     t.fill_rect(Rect::new(cx, r.y + 12.0 * s, 1.5 * s, r.h - 24.0 * s), ch.fg);
                 }
@@ -504,7 +680,7 @@ impl App {
             Overlay::List { title, query, show_input, items, sel, anchor } => {
                 let visible = filter_items(items, query);
                 let row_h = (32.0 * s).round();
-                let max_rows = 10usize;
+                let max_rows = self.list_rows(*show_input, *anchor);
                 let shown = visible.len().min(max_rows);
                 let input_h = if *show_input { 48.0 * s } else { 0.0 };
                 let w = if anchor.is_some() { (260.0 * s).min(self.width - 10.0) } else { (600.0 * s).min(self.width - 30.0) };
@@ -536,6 +712,7 @@ impl App {
                     }
                     // colour entries get a swatch (the tab picker), so the choice is seen, not just read
                     let swatch = match &items[*vi].1 {
+                        Cmd::Group(id, GroupAction::Visit) => self.tabs.iter().position(|t| t.id == *id).map(|i| self.tab_hue(ch, i)),
                         Cmd::SetTabColor(ti, c) => {
                             Some(c.unwrap_or_else(|| ch.hues[self.tabs.get(*ti).map_or(0, |t| t.id) as usize % ch.hues.len()]))
                         }
@@ -562,6 +739,37 @@ impl App {
                 }
             }
         }
+    }
+
+    pub fn dismiss_tab_hint(&mut self) {
+        if matches!(self.tab_hint.take(), Some((_, _, true))) {
+            self.invalidate();
+        }
+    }
+
+    pub fn tick_tab_hint(&mut self) {
+        if let Some((_, since, shown)) = &mut self.tab_hint {
+            if !*shown && since.elapsed() >= std::time::Duration::from_millis(450) {
+                *shown = true;
+                self.invalidate();
+            }
+        }
+    }
+
+    pub fn visible_tab_hint(&self) -> Option<(usize, String)> {
+        let (i, _, true) = self.tab_hint? else { return None };
+        if self.tabs_hidden()
+            || self.drag_tab.is_some()
+            || self.mouse_buttons_down != 0
+            || !matches!(self.overlay, Overlay::None | Overlay::Find)
+            || i >= self.tabs.len()
+            || self.hit_test(self.mouse_pos.0, self.mouse_pos.1) != Hit::Tab(i)
+        {
+            return None;
+        }
+        let title = self.tab_title(i);
+        let title = if let Some(group) = &self.tabs[i].group { format!("{group}\n{title}") } else { title };
+        (!title.is_empty()).then_some((i, title))
     }
 
     fn draw_toast(&self, t: &Target, ch: &Chrome) {

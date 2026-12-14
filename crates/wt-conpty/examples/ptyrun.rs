@@ -14,20 +14,8 @@ fn main() {
     let cmd = args[2..].join(" ");
     let term = Arc::new(Mutex::new(Terminal::new(30, 100, 100, Theme::default())));
     let slot: Arc<Mutex<Option<wt_conpty::PtyWriter>>> = Arc::new(Mutex::new(None));
-    let host: Option<Arc<dyn wt_conpty::ConsoleHost>> = if native {
-        let s2 = slot.clone();
-        Some(Arc::new(TermHost::new(
-            term.clone(),
-            move |r| {
-                if let Some(w) = s2.lock().unwrap().as_ref() {
-                    w.write_response(r);
-                }
-            },
-            || {},
-        )))
-    } else {
-        None
-    };
+    let host: Option<Arc<dyn wt_conpty::ConsoleHost>> =
+        if native { Some(Arc::new(TermHost::for_server(term.clone(), || {}))) } else { None };
     let (tx, rx) = channel();
     let (t2, s3) = (term.clone(), slot.clone());
     let pty = Pty::spawn(

@@ -1,6 +1,6 @@
 //! Cells, styles and rows.
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Color {
     #[default]
     Default,
@@ -8,7 +8,7 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Attrs(pub u16);
 
 impl Attrs {
@@ -48,7 +48,7 @@ impl Attrs {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
@@ -56,7 +56,7 @@ pub struct Style {
     pub attrs: Attrs,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     pub ch: char,
     /// Index+1 into the terminal's grapheme table (extra combining scalars); 0 = none.
@@ -96,7 +96,7 @@ impl Cell {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Row {
     pub cells: Vec<Cell>,
     /// True when this row soft-wraps into the next one.

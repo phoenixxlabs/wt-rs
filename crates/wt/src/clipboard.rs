@@ -5,9 +5,15 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+// The hidden self-tests must never read or replace the user's clipboard.
+thread_local! { static TEST_TEXT: std::cell::RefCell<Option<String>> = const {std::cell::RefCell::new(None)}; }
+
 const CF: u32 = CF_UNICODETEXT.0 as u32;
 
 pub fn get_text(hwnd: HWND) -> Option<String> {
+    if crate::wnd::TEST_MODE.get() {
+        return TEST_TEXT.with(|t| t.borrow().clone());
+    }
     unsafe {
         // Another process may hold the clipboard briefly; retry a few times.
         let mut opened = false;
@@ -43,6 +49,10 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
 }
 
 pub fn set_text(hwnd: HWND, text: &str) -> bool {
+    if crate::wnd::TEST_MODE.get() {
+        TEST_TEXT.replace(Some(text.into()));
+        return true;
+    }
     unsafe {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * 2;

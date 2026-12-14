@@ -7,7 +7,7 @@ use std::sync::Arc;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 40);
 
 /// The control keys of one command (`key=value,key=value;payload`).
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cmd {
     pub action: char,
     pub format: u32,

@@ -67,6 +67,7 @@ pub enum Action {
     SettingsMenu,
     CommandPalette,
     RenameTab,
+    TabPosition,
     /// Open the tab colour picker.
     TabColor,
     SendInput(String),
@@ -288,6 +289,7 @@ pub fn parse_action(v: &Value) -> Option<Action> {
         "openSettings" => Action::OpenSettings,
         "settingsMenu" => Action::SettingsMenu,
         "commandPalette" => Action::CommandPalette,
+        "tabPosition" => Action::TabPosition,
         "renameTab" => Action::RenameTab,
         "tabColor" => Action::TabColor,
         "sendInput" => Action::SendInput(arg("input").and_then(|s| s.as_str())?.to_string()),
@@ -402,6 +404,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::simple("settingsMenu", "ctrl+comma"),
         KeyBinding::simple("openSettings", "ctrl+shift+comma"),
         KeyBinding::simple("commandPalette", "ctrl+shift+p"),
+        KeyBinding::simple("tabPosition", "ctrl+shift+l"),
         KeyBinding::simple("renameTab", "ctrl+shift+r"),
     ];
     for i in 1..=9 {

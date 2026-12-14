@@ -162,6 +162,7 @@ impl App {
             focus: NO_PANE,
             zoomed: None,
             custom_title: None,
+            group: None,
             broadcast: false,
             color: None,
             kind: TabKind::Settings,
@@ -225,8 +226,14 @@ impl App {
                     on_off(s.reload_environment_variables),
                 ));
                 r.push(Row::new(
+                    "Automatic session recovery",
+                    "Keep protected layouts for the last 12 closed windows on this PC.",
+                    "sessionRecovery",
+                    on_off(s.session_recovery),
+                ));
+                r.push(Row::new(
                     "Restore tabs on launch",
-                    "Reopen the tabs (profile, folder, title and colour) you had open when you closed the window.",
+                    "Resume the latest closed window on startup when automatic recovery is enabled.",
                     "restoreLayout",
                     on_off(s.restore_layout),
                 ));
@@ -364,8 +371,20 @@ impl App {
                     on_off(s.minimize_to_tray),
                 ));
                 r.push(Row::new(
+                    "Tab position",
+                    "Place tabs along an edge of the window. Side tabs keep titles horizontal.",
+                    "tabPosition",
+                    Ctl::Choice(strs(&["top", "left", "right", "bottom"]), s.tab_position.clone()),
+                ));
+                r.push(Row::new(
+                    "Sidebar width",
+                    "Drag the inner edge of a side tab bar to resize it. Double-click to reset.",
+                    "sidebarWidth",
+                    Ctl::Stepper { min: 96., max: 16384., step: 8., value: s.sidebar_width as f32, decimals: 0 },
+                ));
+                r.push(Row::new(
                     "Tab width",
-                    "How wide tabs are.",
+                    "Width of tabs along the top or bottom.",
                     "tabWidthMode",
                     Ctl::Choice(strs(&["equal", "titleLength", "compact"]), s.tab_width_mode.clone()),
                 ));
@@ -606,7 +625,7 @@ impl App {
                 ));
                 r.push(Row::new(
                     "Release idle memory",
-                    "After a few quiet seconds, hand memory (wt-rs's and its shells') back to Windows. It returns on demand.",
+                    "Pause idle cursor blinking and release graphics resources when minimised or hidden.",
                     "trimIdleMemory",
                     on_off(s.trim_idle_memory),
                 ));
@@ -641,7 +660,7 @@ impl App {
                 )));
                 r.push(g(Row::new(
                     "Tab title",
-                    "Replaces the title the shell sets.",
+                    "Overrides shell titles. Leave blank to follow the shell. Renamed tabs keep their own name.",
                     "tabTitle",
                     Ctl::Text(p.tab_title.clone().unwrap_or_default()),
                 )));
@@ -1235,6 +1254,10 @@ impl App {
         let rows = self.page_rows(self.settings_ui.page);
         let Some(row) = rows.get(i) else { return };
         self.settings_ui.focus = i;
+        if row.key == "tabPosition" {
+            self.open_layout();
+            return;
+        }
         match &row.ctl {
             Ctl::Toggle(on) => self.commit_ctl(i, (!on).to_string()),
             Ctl::Choice(opts, cur) => {

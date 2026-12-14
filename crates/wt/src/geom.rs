@@ -31,6 +31,13 @@ pub fn tab_widths(mode: &str, active: usize, title_w: &[f32], avail: f32, s: f32
     }
 }
 
+/// Count complete cells using the same padding for process launch and resize.
+pub fn grid_size((width, height): (f32, f32), pad: f32, (cw, ch): (f32, f32)) -> (usize, usize) {
+    let cols = (((width - 2. * pad) / cw).floor() as usize).max(2);
+    let rows = (((height - 2. * pad) / ch).floor() as usize).max(1);
+    (rows, cols)
+}
+
 /// Snap a proposed window size so the terminal grid is a whole number of cells.
 /// `nc` is the non-client size, `fixed` everything inside the client that is not grid (padding, title
 /// bar), `cell` the cell size. Returns the window size, rounded to the nearest whole cell count (>= 1).

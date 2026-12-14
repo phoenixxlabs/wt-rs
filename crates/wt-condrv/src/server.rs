@@ -1751,9 +1751,13 @@ impl Inner {
     /// VT input can read them, so everything else is dropped instead of becoming fake keystrokes.
     pub fn write_response(&self, bytes: &[u8]) {
         let mut st = self.state.lock().unwrap();
-        if st.in_mode & ENABLE_VT_INPUT != 0 {
-            let recs = raw_char_records(bytes, &mut st);
-            self.push_records(&mut st, recs);
+        self.deliver_response(&mut st, bytes);
+    }
+
+    fn deliver_response(&self, st: &mut State, bytes: &[u8]) {
+        if !bytes.is_empty() && st.in_mode & ENABLE_VT_INPUT != 0 {
+            let recs = raw_char_records(bytes, st);
+            self.push_records(st, recs);
         }
     }
 
@@ -1783,6 +1787,8 @@ impl Inner {
             }
             let mut st = self.state.lock().unwrap();
             self.handle(&mut st, req);
+            // Deliver under the existing guard before the next client read.
+            self.deliver_response(&mut st, &self.host.take_replies());
             self.update_event(&st);
         }
     }

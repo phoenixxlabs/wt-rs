@@ -15,6 +15,33 @@ fn screen(t: &Terminal) -> Vec<String> {
 }
 
 #[test]
+fn alt_screen_shrinks_from_bottom_and_preserves_banner() {
+    let mut t = term(8, 40);
+    t.advance(b"\x1b[?1049h\x1b[HMerry Christmas\r\nfirst line\x1b[8;1Hfooter");
+    t.resize(5, 30);
+    assert_eq!(line(&t, 0), "Merry Christmas");
+    assert_eq!(line(&t, 1), "first line");
+    t.resize(9, 42);
+    assert_eq!(line(&t, 0), "Merry Christmas");
+    assert!(line(&t, 7).is_empty());
+}
+
+#[test]
+fn transcript_above_pinned_prompt_scrolls_into_history() {
+    let mut t = Terminal::new(5, 20, 3, Theme::default());
+    t.advance(b"one\r\ntwo\r\nthree\r\nrule\r\nprompt\x1b[1;3r\x1b[3;1H\r\nfour");
+    assert_eq!(screen(&t), ["two", "three", "four", "rule", "prompt"]);
+    t.scroll_view(1);
+    assert_eq!(line(&t, 0), "one");
+    t.advance(b"\r\nfive\r\nsix\r\nseven");
+    assert_eq!(line(&t, 0), "two");
+    t.scroll_to_bottom();
+    assert_eq!(screen(&t), ["five", "six", "seven", "rule", "prompt"]);
+    t.advance(b"\x1b[?1049h\x1b[1;3r\x1b[3;1H\r\n");
+    assert_eq!(t.scrollback_len(), 0);
+}
+
+#[test]
 fn prints_and_wraps() {
     let mut t = term(3, 5);
     t.advance(b"abcdefgh");

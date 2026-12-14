@@ -6,7 +6,7 @@ use std::sync::Arc;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A decoded picture (straight RGBA, row by row).
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Image {
     pub id: u64,
     pub width: usize,

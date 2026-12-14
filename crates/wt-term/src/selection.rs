@@ -4,13 +4,13 @@
 use crate::cell::*;
 use crate::term::Terminal;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub row: u64,
     pub col: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SelMode {
     Cells,
     Words,
@@ -18,7 +18,7 @@ pub enum SelMode {
     Block,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Selection {
     pub anchor: Point,
     pub head: Point,

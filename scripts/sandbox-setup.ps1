@@ -5,8 +5,9 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\wt-rs'
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoenixxLabs.wt-rs'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory','DoNotVerify')) 'wt-rs.lnk'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs','DoNotVerify')) 'wt-rs.lnk'
+$resume = Join-Path ([Environment]::GetFolderPath('Programs','DoNotVerify')) 'Resume wt-rs.lnk'
 $config = Join-Path $env:APPDATA 'wt-rs'
-if ((Test-Path $dest) -or (Test-Path $key) -or (Test-Path $menu) -or (Test-Path $desktop)) { throw 'Use a fresh Sandbox account.' }
+if ((Test-Path $dest) -or (Test-Path $key) -or (Test-Path $menu) -or (Test-Path $resume) -or (Test-Path $desktop)) { throw 'Use a fresh Sandbox account.' }
 $source = Join-Path $env:TEMP ('setup-' + [guid]::NewGuid() + '.exe')
 Copy-Item "$PSScriptRoot\wt-rs-setup.exe" $source
 function Invoke-SetupTest([string]$Options,[int]$Expected=0) {
@@ -25,6 +26,8 @@ Invoke-SetupTest '--quiet'
 Assert-Setup ((Test-Path "$dest\wt.exe") -and (Test-Path $menu) -and !(Test-Path $desktop) -and !(Test-Path "$dest\wt-azure.exe")) 'Base install, Start shortcut, no optional components'
 Assert-Setup ((Get-ItemProperty $key).InstallLocation -eq $dest) 'Windows Installed apps entry'
 New-Item -ItemType Directory -Force $config | Out-Null
+$resumeLink=(New-Object -ComObject WScript.Shell).CreateShortcut($resume)
+Assert-Setup ($resumeLink.TargetPath -eq "$dest\wt.exe" -and $resumeLink.Arguments -eq '--restore') 'Resume shortcut requests session restoration'
 $sentinel = Join-Path $config ('keep-' + [guid]::NewGuid() + '.txt')
 Set-Content -LiteralPath $sentinel -Value 'preserve'
 $unknown = Join-Path $dest 'keep-user-file.txt'
@@ -52,7 +55,7 @@ Assert-Setup (([string][Environment]::GetEnvironmentVariable('Path','User') -ceq
 Assert-Setup (((& "$dest\wt.exe" --list-profiles | Out-String) -notmatch 'Azure Cloud Shell')) 'Azure profile deactivated'
 $p = Start-Process -FilePath "$dest\wt-rs-setup.exe" -ArgumentList '--quiet --uninstall' -PassThru -WindowStyle Hidden -Wait
 for ($i=0; $i -lt 30 -and (Test-Path $key); $i++) { Start-Sleep -Milliseconds 300 }
-Assert-Setup (!(Test-Path $key) -and !(Test-Path $menu) -and !(Test-Path "$dest\wt-rs-setup.exe") -and !(Test-Path "$dest\wt.exe")) 'Uninstall via registered setup'
+Assert-Setup (!(Test-Path $key) -and !(Test-Path $resume) -and !(Test-Path $menu) -and !(Test-Path "$dest\wt-rs-setup.exe") -and !(Test-Path "$dest\wt.exe")) 'Uninstall via registered setup'
 Assert-Setup (((Get-Content $unknown) -eq 'untouched') -and ((Get-Content $sentinel) -eq 'preserve')) 'User files and settings retained'
 Remove-Item -LiteralPath $sentinel,$unknown,$source
 if (!(Get-ChildItem -LiteralPath $dest -Force)) { Remove-Item -LiteralPath $dest }

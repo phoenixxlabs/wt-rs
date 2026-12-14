@@ -1,4 +1,4 @@
-//! The menu command is the only entry point. The worker never launches an installer.
+//! The menu command is the only entry point. Only an explicit confirmation starts the verified installer.
 use serde::Deserialize;
 use std::{
     cell::RefCell,
@@ -42,9 +42,11 @@ struct Asset {
 struct Offer {
     version: String,
     url: String,
+    hash: String,
+    size: usize,
 }
 
-fn version(s: &str) -> Result<[u32; 3]> {
+pub(crate) fn version(s: &str) -> Result<[u32; 3]> {
     let mut parts = s.split('.');
     let mut numbers = [0; 3];
     for n in &mut numbers {
@@ -95,7 +97,7 @@ fn check(current: &str, get: impl Fn((&str, &str)) -> Result<(u32, Vec<u8>)>) ->
         } else {
             format!("https://github.com/phoenixxlabs/wt-rs/releases/download/v{v}/{SETUP}")
         };
-        return Ok(Some(Offer { version: v.into(), url }));
+        return Ok(Some(Offer { version: v.into(), url, hash: hash.to_ascii_lowercase(), size: asset.size as usize }));
     }
     Err("No public wt-rs release is available yet.")
 }
@@ -119,6 +121,10 @@ impl Drop for Handle {
 }
 
 fn fetch((host, path): (&str, &str)) -> Result<(u32, Vec<u8>)> {
+    request(host, path, LIMIT, false)
+}
+
+fn request(host: &str, path: &str, limit: usize, github_asset: bool) -> Result<(u32, Vec<u8>)> {
     let err = |_| NETWORK;
     unsafe {
         let agent = HSTRING::from(format!("wt-rs/{VERSION}"));
@@ -134,8 +140,10 @@ fn fetch((host, path): (&str, &str)) -> Result<(u32, Vec<u8>)> {
             null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        WinHttpSetOption(Some(req.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))
-            .map_err(err)?;
+        if !github_asset {
+            WinHttpSetOption(Some(req.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))
+                .map_err(err)?;
+        }
         WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(err)?;
         WinHttpReceiveResponse(req.0, null_mut()).map_err(err)?;
         let mut code = 0u32;
@@ -160,7 +168,7 @@ fn fetch((host, path): (&str, &str)) -> Result<(u32, Vec<u8>)> {
             if n == 0 {
                 break;
             }
-            if data.len() + n as usize > LIMIT {
+            if data.len() + n as usize > limit {
                 return Err(INVALID);
             }
             data.extend_from_slice(&buf[..n as usize]);
@@ -215,6 +223,9 @@ pub fn finish(hwnd: HWND) {
     let (message, style) = match &result {
         Err(e) => (e.to_string(), MB_OK | MB_ICONWARNING),
         Ok(None) => (format!("wt-rs {VERSION} is up to date."), MB_OK | MB_ICONINFORMATION),
+        Ok(Some(offer)) if crate::live::installed()=>(
+            format!("Update all wt-rs windows to {}?\n\nSetup will verify the download and keep your shells running. Windows in use may switch after you finish editing settings or close a dialog.",offer.version),
+            MB_YESNO|MB_DEFBUTTON2|MB_ICONINFORMATION),
         Ok(Some(offer)) => (
             format!(
                 "wt-rs {} is available. You have {VERSION}.\n\nOpen the installer download in your browser? You choose when to run it.",
@@ -225,7 +236,59 @@ pub fn finish(hwnd: HWND) {
     };
     let answer = unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(message), w!("wt-rs updates"), style) };
     if let (IDYES, Ok(Some(offer))) = (answer, result) {
-        crate::wnd::open_url(hwnd, &offer.url);
+        if crate::live::installed() {
+            crate::wnd::with_app_of(hwnd, |a| a.toast("Downloading and verifying the update..."));
+            std::thread::spawn(move || {
+                if let Err(msg) = install(offer) {
+                    unsafe {
+                        MessageBoxW(None, &HSTRING::from(msg), w!("wt-rs update failed"), MB_OK | MB_ICONWARNING);
+                    }
+                }
+            });
+        } else {
+            crate::wnd::open_url(hwnd, &offer.url);
+        }
+    }
+}
+
+fn verify(data: &[u8], offer: &Offer) -> Result<()> {
+    use windows::Win32::Security::Cryptography::*;
+    let mut digest = [0u8; 32];
+    if data.len() != offer.size
+        || unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut digest) }.is_err()
+        || digest.iter().map(|b| format!("{b:02x}")).collect::<String>() != offer.hash
+    {
+        return Err("Installer verification failed. No update was applied.");
+    }
+    Ok(())
+}
+fn install(offer: Offer) -> Result<()> {
+    use std::{
+        fs,
+        io::{self, Write},
+        os::windows::process::CommandExt,
+    };
+    let (host, path) = offer.url.strip_prefix("https://").and_then(|url| url.split_once('/')).ok_or(INVALID)?;
+    let (status, data) = request(host, &format!("/{path}"), offer.size, host == "github.com")?;
+    if status != 200 {
+        return Err(NETWORK);
+    }
+    verify(&data, &offer)?;
+    let fail = "Could not apply the update. Check disk space and try again.";
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.map_err(|_| fail)?;
+    let dir = std::env::temp_dir().join(format!("wt-rs-{id:?}"));
+    fs::create_dir(&dir).map_err(|_| fail)?;
+    let exe = dir.join(SETUP);
+    let result = (|| -> io::Result<_> {
+        fs::File::create_new(&exe)?.write_all(&data)?;
+        std::process::Command::new(&exe).arg("--update").creation_flags(0x08000000).status()
+    })();
+    let _ = fs::remove_file(&exe);
+    let _ = fs::remove_dir(&dir);
+    if result.is_ok_and(|s| s.success()) {
+        Ok(())
+    } else {
+        Err(fail)
     }
 }
 
@@ -233,6 +296,19 @@ pub fn finish(hwnd: HWND) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn verifies_exact_installer() {
+        let offer = Offer {
+            version: "1.2.3".into(),
+            url: String::new(),
+            size: 3,
+            hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        assert!(verify(b"abc", &offer).is_ok());
+        assert!(verify(b"abd", &offer).is_err());
+        assert!(verify(b"abcx", &offer).is_err());
+    }
 
     fn release(tag: &str) -> serde_json::Value {
         json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[{

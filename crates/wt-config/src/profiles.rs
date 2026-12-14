@@ -24,7 +24,7 @@ pub fn guid_for(name: &str) -> String {
 
 fn find_in_path(exe: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
+    std::env::split_paths(&path).filter(|p| p.is_absolute()).map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
 fn profile(name: &str, cmd: String, scheme: Option<&str>) -> Profile {
@@ -73,24 +73,34 @@ pub fn detect() -> Vec<Profile> {
     let cmd = PathBuf::from(&sysroot).join("System32\\cmd.exe");
     out.push(profile("Command Prompt", if cmd.is_file() { quote(&cmd) } else { "cmd.exe".into() }, None));
 
-    // Git Bash.
-    for gb in ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe"] {
-        if Path::new(gb).is_file() {
-            let mut p = profile("Git Bash", format!("\"{gb}\" -i -l"), None);
-            p.starting_directory = Some("%USERPROFILE%".into());
-            out.push(p);
-            break;
+    // Prefer Git for Windows' own bash, never the legacy System32 WSL shim.
+    let mut roots: Vec<PathBuf> =
+        ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join("Git")).collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join(r"Programs\Git"));
+    }
+    if let Some(git) = find_in_path("git.exe") {
+        if let Some(root) = git.parent().and_then(Path::parent) {
+            roots.push(root.to_path_buf());
         }
     }
-
-    // WSL distros.
-    if let Some(wsl) = find_in_path("wsl.exe") {
-        if let Some(distros) = wsl_distros(&wsl) {
-            for d in distros {
-                let mut p = profile(&d, format!("{} -d {}", quote(&wsl), d), None);
-                p.starting_directory = Some("~".into());
-                out.push(p);
-            }
+    if let Some(gb) = roots.into_iter().map(|r| r.join(r"bin\bash.exe")).find(|p| p.is_file()) {
+        let mut p = profile("Git Bash", format!("{} --login -i", quote(&gb)), None);
+        p.starting_directory = Some("%USERPROFILE%".into());
+        out.push(p);
+    }
+    let wsl = PathBuf::from(&sysroot).join(r"System32\wsl.exe");
+    if wsl.is_file() {
+        for (d, id) in wsl_distros() {
+            // Some WSL versions treat literal quotes in -d as part of the name.
+            let selector = if d.chars().any(char::is_whitespace) || d.starts_with('-') {
+                format!("--distribution-id {id}")
+            } else {
+                format!("-d {d}")
+            };
+            let mut p = profile(&d, format!("{} {selector}", quote(&wsl)), None);
+            p.starting_directory = Some("~".into());
+            out.push(p);
         }
     }
 
@@ -102,6 +112,17 @@ pub fn detect() -> Vec<Profile> {
     if azure_helper().is_some() {
         out.push(Profile { guid: AZURE_GUID.into(), name: AZURE_NAME.into(), commandline: AZURE_EXE.into(), ..Default::default() });
     }
+    for (name, exe) in [("Nushell", "nu.exe"), ("Elvish", "elvish.exe"), ("Xonsh", "xonsh.exe"), ("PowerShell Preview", "pwsh-preview.exe")]
+    {
+        if let Some(path) = find_in_path(exe) {
+            out.push(profile(name, quote(&path), None));
+        }
+    }
+    for (name, path) in [("MSYS2", r"C:\msys64\usr\bin\bash.exe"), ("Cygwin", r"C:\cygwin64\bin\bash.exe")] {
+        if Path::new(path).is_file() {
+            out.push(profile(name, format!("\"{path}\" --login -i"), None));
+        }
+    }
     out
 }
 
@@ -111,28 +132,59 @@ fn cmd_rs() -> Option<PathBuf> {
     installed.or_else(|| find_in_path("cmd-rs.exe"))
 }
 
-fn wsl_distros(wsl: &Path) -> Option<Vec<String>> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(wsl);
-    cmd.args(["-l", "-q"]).stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+// Read registered distributions directly. Running wsl.exe -l on the UI
+// thread can block startup or settings reload while the service is busy.
+#[cfg(windows)]
+fn wsl_distros() -> Vec<(String, String)> {
+    use windows::{
+        core::{w, PCWSTR, PWSTR},
+        Win32::{Foundation::ERROR_SUCCESS, System::Registry::*},
+    };
+    let mut result = Vec::new();
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Lxss"), None, KEY_READ, &mut root)
+            != ERROR_SUCCESS
+        {
+            return result;
+        }
+        for index in 0.. {
+            let mut key = [0u16; 256];
+            let mut n = 255;
+            if RegEnumKeyExW(root, index, Some(PWSTR(key.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
+                break;
+            }
+            let mut value = [0u16; 256];
+            let mut bytes = std::mem::size_of_val(&value) as u32;
+            if RegGetValueW(
+                root,
+                PCWSTR(key.as_ptr()),
+                w!("DistributionName"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(value.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            ) == ERROR_SUCCESS
+            {
+                let name = String::from_utf16_lossy(&value[..(bytes as usize / 2).saturating_sub(1)]);
+                if !name.is_empty() && !name.starts_with("docker-desktop") && !name.contains(['"', '%', '\\', '\0']) {
+                    let id = String::from_utf16_lossy(&key[..n as usize]);
+                    if id.len() == 38 && id.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '{' | '}' | '-')) {
+                        result.push((name, id));
+                    }
+                }
+            }
+        }
+        let _ = RegCloseKey(root);
     }
-    let o = cmd.output().ok()?;
-    if !o.status.success() {
-        return None;
-    }
-    // Output is UTF-16LE.
-    let u16s: Vec<u16> = o.stdout.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    let text = String::from_utf16_lossy(&u16s);
-    let v: Vec<String> = text
-        .lines()
-        .map(|l| l.trim().trim_start_matches('\u{feff}').to_string())
-        .filter(|l| !l.is_empty() && !l.starts_with("docker-desktop"))
-        .collect();
-    Some(v)
+    result.sort();
+    result.dedup();
+    result
+}
+
+#[cfg(not(windows))]
+fn wsl_distros() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -144,9 +196,9 @@ mod tests {
     fn cmd_rs_is_listed_once_after_existing_shells() {
         let Some(path) = cmd_rs() else { return };
         let all = detect();
-        let last = all.iter().rev().find(|p| p.guid != AZURE_GUID).expect("at least one profile");
-        assert_eq!(last.name, "cmd-rs");
-        assert_eq!(last.commandline, quote(&path));
+        let cmd = all.iter().position(|p| p.name == "cmd-rs").unwrap();
+        assert!(cmd > all.iter().position(|p| p.name == "Command Prompt").unwrap());
+        assert_eq!(all[cmd].commandline, quote(&path));
         assert_eq!(all.iter().filter(|p| p.name == "cmd-rs").count(), 1);
         assert!(all.iter().any(|p| p.name == "Command Prompt"), "the real Command Prompt stays");
     }

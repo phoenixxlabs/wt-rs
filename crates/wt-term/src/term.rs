@@ -8,7 +8,7 @@ use std::hash::BuildHasher;
 use unicode_width::UnicodeWidthChar;
 use wt_vt::{Params, Parser, Perform};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CursorShape {
     Block,
     Underline,
@@ -17,7 +17,7 @@ pub enum CursorShape {
     EmptyBlock,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum MouseMode {
     #[default]
     None,
@@ -29,7 +29,7 @@ pub enum MouseMode {
     Motion,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum MouseEncoding {
     #[default]
     X10,
@@ -37,7 +37,7 @@ pub enum MouseEncoding {
     Utf8,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Modes {
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -80,13 +80,13 @@ impl Default for Modes {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum Charset {
     Ascii,
     DecGraphics,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct SavedCursor {
     x: usize,
     y: usize,
@@ -97,7 +97,7 @@ struct SavedCursor {
     gl: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProgressState {
     #[default]
     None,
@@ -107,14 +107,14 @@ pub enum ProgressState {
     Warning,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Hyperlink {
     pub id: String,
     pub uri: String,
 }
 
 /// A shell-integration mark (OSC 133).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkKind {
     PromptStart,
     CommandStart,
@@ -122,7 +122,7 @@ pub enum MarkKind {
     CommandEnd(Option<i32>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mark {
     /// Stable row id (grid.base + index).
     pub row: u64,
@@ -130,7 +130,7 @@ pub struct Mark {
 }
 
 /// A picture (sixel) pinned to a row of the buffer.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlacedImage {
     pub image: crate::sixel::Image,
     /// Stable id of the row of the picture's top edge (see `view_row_id`).
@@ -151,18 +151,23 @@ pub struct PlacedImage {
 const MAX_IMAGE_BYTES: usize = 256 << 20;
 
 /// A kitty animation: frame 1 is the stored image, later frames come from `a=f`.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Anim {
     /// (picture, gap in ms)
     pub frames: Vec<(crate::sixel::Image, u32)>,
     pub running: bool,
     /// 0 = infinite, otherwise the number of passes.
     pub loops: u32,
+    #[serde(skip, default = "std::time::Instant::now")]
     pub started: std::time::Instant,
     /// Frame shown while stopped (0-based).
     pub held: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Terminal {
+    #[serde(skip)]
+    pub relay: Option<OutputRelay>,
     pub anims: HashMap<u32, Anim>,
     pub images: Vec<PlacedImage>,
     kitty_pending: Option<(crate::kitty::Cmd, Vec<u8>)>,
@@ -315,6 +320,7 @@ impl Terminal {
             images: Vec::new(),
             kitty_pending: None,
             kitty_store: Vec::new(),
+            relay: None,
             anims: HashMap::new(),
             kitty_next_id: 1 << 30,
             cell_px: (10, 20),
@@ -326,6 +332,13 @@ impl Terminal {
     // ---------------------------------------------------------------- public API
 
     pub fn advance(&mut self, bytes: &[u8]) {
+        if let Some(send) = &self.relay {
+            send(bytes, false);
+        }
+        self.feed(bytes)
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::take(&mut self.parser);
         parser.advance(self, bytes);
         self.parser = parser;
@@ -336,15 +349,18 @@ impl Terminal {
     /// program writing to its original screen buffer while another one is active). The alternate
     /// screen keeps its contents and cursor and is shown again afterwards.
     pub fn advance_primary(&mut self, bytes: &[u8]) {
+        if let Some(send) = &self.relay {
+            send(bytes, true);
+        }
         if !self.in_alt {
-            self.advance(bytes);
+            self.feed(bytes);
             return;
         }
         self.save_cursor(); // the alternate screen's cursor, into `saved_alt`
         let region = (self.top, self.bottom);
         let offset = self.display_offset;
         self.leave_alt(true);
-        self.advance(bytes);
+        self.feed(bytes);
         self.save_cursor(); // wherever the primary screen's cursor ended up, into `saved_main`
         if self.alt.rows == 0 {
             self.alt = Grid::new(self.rows, self.cols, 0);
@@ -500,8 +516,20 @@ impl Terminal {
         if cols != self.cols {
             self.images.clear(); // reflow moves rows around: pictures would end up in the wrong place
         }
-        let was_scrolled = self.display_offset > 0;
-        let (nx, ny, np) = self.main.resize_reflow(rows, cols, (self.cx, self.cy, self.pending_wrap));
+        let anchor = (self.display_offset > 0 && self.cols == cols).then(|| self.view_row_id(0));
+        let cursor = if self.in_alt {
+            self.saved_main.map_or((0, 0, false), |s| (s.x, s.y, s.pending_wrap))
+        } else {
+            (self.cx, self.cy, self.pending_wrap)
+        };
+        let (nx, ny, np) = self.main.resize_reflow(rows, cols, cursor);
+        if self.in_alt {
+            if let Some(saved) = &mut self.saved_main {
+                saved.x = nx;
+                saved.y = ny;
+                saved.pending_wrap = np;
+            }
+        }
         if !self.in_alt {
             self.cx = nx;
             self.cy = ny;
@@ -524,8 +552,9 @@ impl Terminal {
             s.x = s.x.min(cols - 1);
             s.y = s.y.min(rows - 1);
         }
-        if !was_scrolled {
-            self.display_offset = 0;
+        if let Some(id) = anchor {
+            let g = self.grid();
+            self.display_offset = (g.base + g.screen_top() as u64).saturating_sub(id) as usize;
         }
         self.display_offset = self.display_offset.min(self.scrollback_len());
         self.generation = self.generation.wrapping_add(1);
@@ -906,7 +935,9 @@ impl Terminal {
         let gen = self.generation;
         let (shape, blink) = self.default_cursor;
         let (title, cwd) = (std::mem::take(&mut self.title), self.cwd.take());
+        let relay = self.relay.take();
         *self = Terminal::new(rows, cols, sb, theme);
+        self.relay = relay;
         self.cell_px = cell_px;
         self.set_default_cursor(shape, blink);
         self.title = title;
@@ -2207,3 +2238,5 @@ impl Perform for Terminal {
         self.osc_dispatch(params, bell_terminated);
     }
 }
+
+pub type OutputRelay = Box<dyn Fn(&[u8], bool) + Send + Sync>;

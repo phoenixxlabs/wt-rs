@@ -60,11 +60,19 @@ Press **Ctrl+Shift+P** for the command palette or **Ctrl+Shift+,** for settings.
 Use **Alt+Shift+D** to split the current tab. Enable `restoreLayout` to reopen
 the last window's layout with fresh shells.
 
+## Resume a window
+
+Open **Sessions** beside the new-tab button to save and reopen a named
+workspace. Start **Resume wt-rs** or run `wt.exe --restore` for the last
+closed window. See [session recovery](docs/GUIDE.md#session-recovery) for
+storage, limits and privacy settings.
+
 ## Check for updates
 
 Choose **Check for updates** from the new-tab menu or search for it with
 **Ctrl+Shift+P**. There are no automatic update checks. You decide whether
-to open the download and when to run Setup.
+to install a verified update across your running windows. See the
+[guide](docs/GUIDE.md) for session continuity and portable downloads.
 
 ## Azure Cloud Shell
 

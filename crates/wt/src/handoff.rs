@@ -209,6 +209,20 @@ impl IClassFactory_Impl for Factory_Impl {
 pub fn register() -> bool {
     unsafe {
         let f: IClassFactory = Factory.into();
-        CoRegisterClassObject(&CLSID_WTRS_HANDOFF, &f, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE).is_ok()
+        if let Ok(cookie) = CoRegisterClassObject(&CLSID_WTRS_HANDOFF, &f, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE) {
+            COOKIE.set(Some(cookie));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+thread_local! {static COOKIE:std::cell::Cell<Option<u32>>=const{std::cell::Cell::new(None)};}
+pub fn revoke() {
+    if let Some(cookie) = COOKIE.take() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoRevokeClassObject(cookie);
+        }
     }
 }

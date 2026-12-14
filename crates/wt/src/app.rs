@@ -13,6 +13,7 @@ use windows::Win32::Foundation::HWND;
 use wt_config::*;
 use wt_term::*;
 
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Tab {
     #[allow(dead_code)]
     pub id: u32,
@@ -20,6 +21,8 @@ pub struct Tab {
     pub focus: PaneId,
     pub zoomed: Option<PaneId>,
     pub custom_title: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
     pub broadcast: bool,
     /// Chosen colour for this tab (from the profile's `tabColor` or the picker); None = automatic.
     pub color: Option<wt_term::Rgb>,
@@ -33,7 +36,7 @@ pub struct Detached {
     pub panes: Vec<Pane>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TabKind {
     Terminal,
     Settings,
@@ -43,18 +46,44 @@ pub enum TabKind {
 pub const NO_PANE: PaneId = u32::MAX;
 
 #[derive(Clone, Debug)]
+pub enum GroupAction {
+    Menu,
+    Create,
+    AddTabs,
+    Add(u32),
+    Join(Option<String>),
+    Rename,
+    NewTab,
+    Ungroup,
+    Visit,
+}
+
+#[derive(Clone, Debug)]
+pub enum NameTarget {
+    Session,
+    Tab,
+    Group(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum Cmd {
     Act(Action),
     SetScheme(String),
     ReloadSettings,
     CloseWindowNow,
+    Recovery(crate::recovery::Action),
+    ConfirmRecovery(String, crate::recovery::Action),
     CloseTabAt(usize),
     MoveTabToNewWindow(usize),
+    ChoosePosition(u32, bool),
+    PlaceBefore(u32, bool, Option<u32>),
     /// Look at what Windows Terminal has and ask before bringing it over.
     MigrateAsk,
     MigrateNow,
     CloseOthersExcept(usize),
     RenameTabAt(usize),
+    Group(u32, GroupAction),
+    ResetTitle(u32),
     TabColorMenu(usize),
     SetTabColor(usize, Option<wt_term::Rgb>),
     DuplicateTabAt(usize),
@@ -74,6 +103,9 @@ pub enum Cmd {
     DuplicateProfile(String),
     DeleteProfile(String),
     ResetShortcuts,
+    DetectShells,
+    ProfilesMenu,
+    GroupsMenu,
     CheckUpdates,
     About,
 }
@@ -91,11 +123,19 @@ pub const TAB_COLORS: &[(&str, &str)] = &[
 ];
 
 pub enum Overlay {
+    InlineEdit(crate::groups::InlineEdit),
+    Sessions(Box<crate::sessions_ui::Panel>),
     None,
+    Layout {
+        sel: usize,
+        opened: Option<Instant>,
+    },
     Find,
     Rename {
+        selected: bool,
         text: String,
-        tab: usize,
+        tab: u32,
+        target: NameTarget,
     },
     List {
         title: String,
@@ -111,6 +151,8 @@ pub enum Overlay {
     },
     /// A Fluent-style flyout (see `menu.rs`).
     Menu {
+        profiles: Option<crate::menu::ProfileFlyout>,
+        tab: Option<u32>,
         items: Vec<crate::menu::MenuItem>,
         sel: usize,
         anchor: Rect,
@@ -122,15 +164,22 @@ pub enum Hit {
     None,
     Tab(usize),
     TabClose(usize),
+    GroupHeader(usize),
     NewTab,
     Dropdown,
+    Groups,
+    Layout,
     Min,
     Max,
     Close,
+    RailGrip,
     Caption,
 }
 
 pub struct TabLayout {
+    pub first_slot: usize,
+    pub slot_count: usize,
+    pub headers: Vec<(usize, Rect)>,
     pub tabs: Vec<Rect>,
     pub closes: Vec<Rect>,
     pub plus: Rect,
@@ -140,9 +189,32 @@ pub struct TabLayout {
     pub close: Rect,
 }
 
+#[derive(Clone, Copy)]
+pub struct TabDrag {
+    pub id: u32,
+    pub group: bool,
+    pub target: Option<GroupDrop>,
+    pub moved: bool,
+    pub ctrl_click: Option<bool>,
+    pub first_visible: Option<usize>,
+    pub start: (f32, f32),
+    pub slot: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GroupDrop {
+    New,
+    Remove,
+    On(u32),
+}
+
 pub struct App {
+    pub folded: std::collections::HashSet<String>,
+    pub pending_fold: Option<(u32, Instant)>,
+    pub marked: std::collections::BTreeSet<u32>,
     pub hwnd: HWND,
     pub settings: Settings,
+    pub recovery: crate::recovery::Recovery,
     pub renderer: Renderer,
     pub rt: Option<windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>,
     pub target: Option<Target>,
@@ -158,11 +230,13 @@ pub struct App {
     pub maximized: bool,
     pub overlay: Overlay,
     pub hover: Hit,
+    pub tab_hint: Option<(usize, Instant, bool)>,
     pub pressed: Hit,
     pub rects: Vec<(PaneId, Rect)>,
     pub dividers: Vec<Divider>,
+    pub rail_drag: Option<crate::bar::RailDrag>,
     pub drag_divider: Option<Divider>,
-    pub drag_tab: Option<usize>,
+    pub drag_tab: Option<TabDrag>,
     /// Set while a tab is dragged far enough off the strip: the window procedure lifts it out.
     pub tear_request: Option<usize>,
     /// Where a tab dragged over this window would land (drawn as a marker in the strip).
@@ -170,23 +244,35 @@ pub struct App {
     /// Fullscreen remembers the placement and style it came from.
     pub saved_placement: Option<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>,
     pub saved_style: isize,
+    pub animation_timer: bool,
     pub blink_on: bool,
     pub focused: bool,
     pub zoom_pt: f32,
     pub toast: Option<(String, Instant)>,
+    shell_scan: Option<std::sync::mpsc::Receiver<Vec<Profile>>>,
+    last_scan: Instant,
+    announce_scan: bool,
+    pub watch: Option<crate::watch::Watch>,
     pub settings_mtime: Option<SystemTime>,
     pub settings_ui: crate::settings_page::SettingsUi,
     /// Test hook: write the first handed-off session's screen here when it ends, then quit.
     pub handoff_dump: Option<std::path::PathBuf>,
     /// Frame-rate readout state (see `Settings::show_fps`).
+    pub output_since: Option<Instant>,
+    pub last_frame: Option<Instant>,
     pub fps: std::cell::Cell<(u32, u32, Instant)>, // (frames this window, last fps, window start)
     pub swallow_char: bool,
     pub high_surrogate: Option<u16>,
-    pub wheel_accum: f32,
+    pub wheel: crate::events::Wheel,
+    pub zoom_wheel: i32,
+    pub menu_wheel: i32,
+    pub tab_wheel: i32,
+    pub layout_click: Option<MouseButton>,
     pub ctrl_down: bool,
     pub last_input: Instant,
     pub mouse_pos: (f32, f32),
     pub mouse_buttons_down: u8,
+    pub pending_click: Option<(PaneId, usize, usize, Mods, MouseEncoding)>,
     pub last_mouse_cell: Option<(PaneId, usize, usize)>,
     pub warnings: Vec<String>,
     pub quit: bool,
@@ -224,6 +310,7 @@ impl App {
         let mtime = std::fs::metadata(Settings::settings_path()).and_then(|m| m.modified()).ok();
         Ok(App {
             hwnd,
+            recovery: Default::default(),
             renderer,
             rt: None,
             target: None,
@@ -239,30 +326,47 @@ impl App {
             maximized: false,
             overlay: Overlay::None,
             hover: Hit::None,
+            tab_hint: None,
             pressed: Hit::None,
             rects: Vec::new(),
             dividers: Vec::new(),
+            rail_drag: None,
             drag_divider: None,
+            marked: Default::default(),
+            folded: Default::default(),
+            pending_fold: None,
             drag_tab: None,
             tear_request: None,
             drop_hint: None,
             saved_placement: None,
             saved_style: 0,
+            animation_timer: false,
             blink_on: true,
             focused: true,
             zoom_pt: 0.0,
             toast: None,
+            shell_scan: None,
+            last_scan: Instant::now(),
+            announce_scan: false,
+            watch: None,
             settings_mtime: mtime,
             settings_ui: Default::default(),
             handoff_dump: None,
+            output_since: None,
+            last_frame: None,
             fps: std::cell::Cell::new((0, 0, Instant::now())),
             swallow_char: false,
             high_surrogate: None,
-            wheel_accum: 0.0,
+            wheel: Default::default(),
+            zoom_wheel: 0,
+            menu_wheel: 0,
+            tab_wheel: 0,
+            layout_click: None,
             ctrl_down: false,
             last_input: Instant::now(),
             mouse_pos: (0.0, 0.0),
             mouse_buttons_down: 0,
+            pending_click: None,
             last_mouse_cell: None,
             bindings: build_bindings(&settings),
             warnings,
@@ -292,22 +396,44 @@ impl App {
         !self.settings.always_show_tabs && self.tabs.len() <= 1
     }
 
-    /// `showTabsInTitlebar: false` puts the tabs in their own row under the caption row.
+    pub fn tab_edge(&self) -> &str {
+        match self.settings.tab_position.as_str() {
+            edge @ ("left" | "right" | "bottom") if !self.fullscreen && !self.tabs_hidden() => edge,
+            _ => "top",
+        }
+    }
+
+    pub fn vertical_tabs(&self) -> bool {
+        matches!(self.tab_edge(), "left" | "right")
+    }
+
+    /// Top tabs can share the caption or use a dedicated row below it.
     pub fn separate_tab_row(&self) -> bool {
-        !self.settings.show_tabs_in_titlebar && !self.tabs_hidden() && !self.fullscreen
+        self.tab_edge() == "top" && !self.settings.show_tabs_in_titlebar && !self.tabs_hidden() && !self.fullscreen
     }
 
     pub fn tab_row_h(&self) -> f32 {
         (36.0 * self.scale()).round()
     }
 
+    pub(crate) fn header_height(&self) -> f32 {
+        if self.fullscreen || self.tabs_hidden() || self.vertical_tabs() || !self.tabs.iter().any(|t| t.group.is_some()) {
+            0.
+        } else {
+            (25. * self.scale()).round()
+        }
+    }
     pub fn titlebar_h(&self) -> f32 {
-        self.caption_h() + if self.separate_tab_row() { self.tab_row_h() } else { 0.0 }
+        self.caption_h()
+            + if self.tab_edge() == "top" { self.header_height() } else { 0. }
+            + if self.separate_tab_row() { self.tab_row_h() } else { 0.0 }
     }
 
     pub fn content_rect(&self) -> Rect {
         let tb = self.titlebar_h();
-        Rect::new(0.0, tb, self.width, (self.height - tb).max(1.0))
+        let side = if self.vertical_tabs() { self.rail_width() } else { 0. };
+        let bottom = if self.tab_edge() == "bottom" { self.tab_row_h() + self.header_height() } else { 0. };
+        Rect::new(if self.tab_edge() == "left" { side } else { 0. }, tb, self.width - side, (self.height - tb - bottom).max(1.))
     }
 
     pub fn pane_gap(&self) -> f32 {
@@ -321,8 +447,16 @@ impl App {
     pub fn tab_layout(&self) -> TabLayout {
         let s = self.scale();
         let cap = self.caption_h();
-        let separate = self.separate_tab_row();
-        let (row_y, tb) = if separate { (cap, self.tab_row_h()) } else { (0.0, cap) };
+        let bottom = self.tab_edge() == "bottom";
+        let extra = self.header_height();
+        let separate = bottom || self.separate_tab_row();
+        let (row_y, tb) = if bottom {
+            (self.height - self.tab_row_h() - extra, self.tab_row_h())
+        } else if separate {
+            (cap, self.tab_row_h())
+        } else {
+            (0.0, cap)
+        };
         let btn_w = (46.0 * s).round();
         let close = Rect::new(self.width - btn_w, 0.0, btn_w, cap);
         let max = Rect::new(close.x - btn_w, 0.0, btn_w, cap);
@@ -330,35 +464,133 @@ impl App {
         let left = (8.0 * s).round();
         let plus_w = (36.0 * s).round();
         let dd_w = (28.0 * s).round();
-        let drag_min = (48.0 * s).round();
-        let right_edge = if separate { self.width - (8.0 * s).round() } else { min.x };
-        let avail = (right_edge - left - plus_w - dd_w - if separate { 0.0 } else { drag_min }).max(60.0 * s);
-        let titles: Vec<f32> = if self.settings.tab_width_mode == "equal" {
-            vec![0.0; self.tabs.len()]
-        } else {
-            (0..self.tabs.len()).map(|i| self.renderer.text_width(&self.tab_title(i), &self.renderer.ui)).collect()
+        // A closed category occupies one slot, even if it contains the active shell.
+        let slots: Vec<_> =
+            (0..self.tabs.len()).filter(|&i| i == 0 || !self.folded_at(i) || self.tabs[i].group != self.tabs[i - 1].group).collect();
+        let focus = match &self.overlay {
+            Overlay::InlineEdit(e) if e.panel.is_none() => self.tabs.iter().position(|t| t.id == e.id).unwrap_or(self.active),
+            _ => self.active,
         };
-        let widths = crate::geom::tab_widths(&self.settings.tab_width_mode, self.active, &titles, avail, s);
-        let mut tabs = Vec::new();
-        let mut closes = Vec::new();
-        let ty = row_y + (4.0 * s).round();
-        let mut x = left;
-        for &tab_w in widths.iter() {
-            let r = Rect::new(x, ty, tab_w, tb - (ty - row_y));
-            x += tab_w;
-            let cs = (20.0 * s).round();
-            closes.push(Rect::new(r.x + r.w - cs - (6.0 * s).round(), r.y + (r.h - cs) / 2.0 - 1.0, cs, cs));
-            tabs.push(r);
+        let active = slots.partition_point(|&i| i <= focus).saturating_sub(1);
+        if self.vertical_tabs() {
+            let rail = self.rail_width();
+            let x = if self.tab_edge() == "left" { 0. } else { self.width - rail };
+            let h = self.tab_row_h();
+            let plus = Rect::new(x + left, cap, plus_w, h);
+            let dropdown = Rect::new(plus.x + plus_w, cap, dd_w, h);
+            let count = (((self.height - cap - h) / h).floor() as usize).max(1);
+            // Count category headings as rows. Repeat the heading if we scroll
+            // into the middle of a long group, keeping the active terminal visible.
+            let heading = |i: usize| self.tabs[i].group.is_some() && !self.folded_at(i);
+            let mut first = active;
+            let mut used = 1 + usize::from(slots.get(first).is_some_and(|&i| heading(i)));
+            while first > 0 {
+                let prev = slots[first - 1];
+                used += 1 + usize::from(heading(prev) && self.tabs[prev].group != self.tabs[slots[first]].group);
+                if used > count {
+                    break;
+                }
+                first -= 1;
+            }
+            if let Some(start) = self.drag_tab.and_then(|d| d.first_visible) {
+                first = start.min(slots.len().saturating_sub(1));
+            }
+            let mut tabs = vec![Rect::new(0., 0., 0., 0.); self.tabs.len()];
+            let mut closes = tabs.clone();
+            let mut headers = Vec::new();
+            let mut row = 0;
+            for (pos, &i) in slots.iter().enumerate().skip(first) {
+                if row >= count {
+                    break;
+                }
+                let grouped = self.tabs[i].group.is_some();
+                if grouped
+                    && (pos == first || self.tabs[slots[pos - 1]].group != self.tabs[i].group)
+                    && (count > 1
+                        || self.folded_at(i)
+                        || matches!(&self.overlay, Overlay::InlineEdit(e) if matches!(e.target,NameTarget::Group(_))))
+                {
+                    headers.push((i, Rect::new(x + left, cap + h * (row + 1) as f32, rail - 2. * left, h - 2. * s)));
+                    row += 1;
+                }
+                if self.folded_at(i) || row >= count {
+                    continue;
+                }
+                let indent = if grouped && rail > 118. * s {
+                    16. * s
+                } else if grouped {
+                    7. * s
+                } else {
+                    0.
+                };
+                let r = Rect::new(x + left + indent, cap + h * (row + 1) as f32, rail - 2. * left - indent, h - 2. * s);
+                row += 1;
+                tabs[i] = r;
+                closes[i] = Rect::new(r.x + r.w - 26. * s, r.y + (r.h - 20. * s) / 2., 20. * s, 20. * s);
+            }
+            return TabLayout { first_slot: first, slot_count: slots.len(), headers, tabs, closes, plus, dropdown, min, max, close };
         }
-        let end = x;
-        let plus = Rect::new(end + (4.0 * s).round(), ty, plus_w, tb - (ty - row_y));
-        let dropdown = Rect::new(plus.x + plus.w, ty, dd_w, tb - (ty - row_y));
-        TabLayout { tabs, closes, plus, dropdown, min, max, close }
+        let drag_min = (48.0 * s).round();
+        let right_edge = if separate { self.width - (8.0 * s).round() } else { self.groups_button().x };
+        let avail = (right_edge - left - plus_w - dd_w - if separate { 0.0 } else { drag_min }).max(60.0 * s);
+        let count = ((avail / (60. * s).round()).floor() as usize).max(1);
+        let first = active.saturating_sub(count - 1);
+        let visible = &slots[first..slots.len().min(first + count)];
+        let mode = self.settings.tab_width_mode.as_str();
+        let titles: Vec<_> = visible
+            .iter()
+            .map(|&i| {
+                if self.folded_at(i) {
+                    self.renderer.text_width(self.tabs[i].group.as_deref().unwrap_or_default(), &self.renderer.ui_bold)
+                } else if mode == "titleLength" || (mode == "compact" && i == focus) {
+                    self.renderer.text_width(&self.tab_title(i), &self.renderer.ui)
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let widths = crate::geom::tab_widths(mode, active - first, &titles, avail, s);
+        let mut tabs = vec![Rect::new(0., 0., 0., 0.); self.tabs.len()];
+        let mut closes = tabs.clone();
+        let mut headers: Vec<(usize, Rect)> = Vec::new();
+        let ty = row_y + extra + (4. * s).round();
+        let height = tb + extra - (ty - row_y);
+        let mut x = left;
+        for (&i, w) in visible.iter().zip(widths) {
+            if self.folded_at(i) {
+                headers.push((i, Rect::new(x, row_y + 3. * s, w, extra + height)));
+            } else {
+                let r = Rect::new(x, ty, w, height);
+                let cs = (20. * s).round();
+                closes[i] = Rect::new(r.x + r.w - cs - (6. * s).round(), r.y + (r.h - cs) / 2. - 1., cs, cs);
+                tabs[i] = r;
+                if extra > 0. && self.tabs[i].group.is_some() {
+                    if let Some((_, header)) = headers.last_mut().filter(|(idx, _)| self.tabs[*idx].group == self.tabs[i].group) {
+                        header.w += w;
+                    } else {
+                        headers.push((i, Rect::new(x, row_y + 3. * s, w, extra)));
+                    }
+                }
+            }
+            x += w;
+        }
+        let plus = Rect::new(x + (4. * s).round(), ty, plus_w, height);
+        let dropdown = Rect::new(plus.x + plus.w, ty, dd_w, plus.h);
+        TabLayout { first_slot: first, slot_count: slots.len(), headers, tabs, closes, plus, dropdown, min, max, close }
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Hit {
-        if self.fullscreen || y >= self.titlebar_h() {
+        if self.rail_grip().is_some_and(|r| r.contains(x, y)) {
+            return Hit::RailGrip;
+        }
+        if self.fullscreen || self.content_rect().contains(x, y) {
             return Hit::None;
+        }
+        if self.layout_button().contains(x, y) {
+            return Hit::Layout;
+        }
+        if self.groups_button().contains(x, y) {
+            return Hit::Groups;
         }
         let l = self.tab_layout();
         if self.tabs_hidden() {
@@ -387,9 +619,12 @@ impl App {
         if l.dropdown.contains(x, y) {
             return Hit::Dropdown;
         }
+        if let Some(&(i, _)) = l.headers.iter().find(|(_, r)| r.contains(x, y)) {
+            return Hit::GroupHeader(i);
+        }
         for i in 0..l.tabs.len() {
             if l.tabs[i].contains(x, y) {
-                let show_close = self.tabs.len() > 1 || true;
+                let show_close = i == self.active || matches!(self.hover,Hit::Tab(j)|Hit::TabClose(j) if j==i);
                 if show_close && l.closes[i].contains(x, y) {
                     return Hit::TabClose(i);
                 }
@@ -405,6 +640,20 @@ impl App {
 
     /// Recompute pane rectangles, resize terminals/PTYs and request a repaint.
     pub fn relayout(&mut self) {
+        self.arm_animation();
+        self.schedule_save();
+        self.folded.retain(|g| self.tabs.iter().any(|t| t.group.as_ref() == Some(g)));
+        if matches!(&self.overlay,Overlay::InlineEdit(e) if !self.tabs.iter().any(|t|t.id==e.id && !matches!(&e.target,NameTarget::Group(name) if t.group.as_ref()!=Some(name))))
+        {
+            self.overlay = Overlay::None;
+        }
+        // A shell may exit while a context menu is open. Never dispatch an indexed
+        // action to a different tab after the strip shifts underneath it.
+        if let Overlay::Menu { tab: Some(id), items, .. } = &self.overlay {
+            if items.iter().any(|it| matches!(it.cmd,Some(Cmd::CloseTabAt(i)) if self.tabs.get(i).map(|t|t.id)!=Some(*id))) {
+                self.overlay = Overlay::None;
+            }
+        }
         // sixel pictures cover whole cells: tell every terminal how big a cell is
         let (cw, ch) = self.cell_size();
         for p in self.panes.values() {
@@ -432,8 +681,7 @@ impl App {
             let pad = self.panes.get(&id).map(|p| self.pane_pad(p)).unwrap_or(0.0);
             if let Some(p) = self.panes.get_mut(&id) {
                 p.rect = r;
-                let cols = (((r.w - 2.0 * pad) / cw).floor() as usize).max(2);
-                let rows = (((r.h - 2.0 * pad) / ch).floor() as usize).max(1);
+                let (rows, cols) = crate::geom::grid_size((r.w, r.h), pad, (cw, ch));
                 p.resize(rows, cols);
             }
         }
@@ -441,6 +689,10 @@ impl App {
     }
 
     pub fn invalidate(&self) {
+        // Hidden self-test HWNDs can discard their update region.
+        if crate::wnd::TEST_MODE.get() {
+            crate::wnd::TEST_INVALIDATIONS.set(crate::wnd::TEST_INVALIDATIONS.get().wrapping_add(1));
+        }
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -504,8 +756,12 @@ impl App {
 
     pub fn new_tab(&mut self, profile: Option<&str>, cwd: Option<String>, cmd: Option<&str>) {
         let prof = self.resolve_profile(profile);
-        let cwd = cwd.or_else(|| self.focus_cwd());
-        let size = self.initial_size();
+        // A selected profile's home may be in a different filesystem (e.g. WSL).
+        let cwd = cwd.or_else(|| if profile.is_some() && prof.starting_directory.is_some() { None } else { self.focus_cwd() });
+        // Start the shell at the actual client size, even when the previous tab was split.
+        let area = self.content_rect();
+        let pad = (prof.padding.unwrap_or(self.settings.padding) * self.scale()).round();
+        let size = crate::geom::grid_size((area.w, area.h), pad, self.cell_size());
         match self.spawn_pane(&prof, cwd, cmd, size) {
             Ok(pid) => {
                 let tab = Tab {
@@ -514,6 +770,7 @@ impl App {
                     focus: pid,
                     zoomed: None,
                     custom_title: None,
+                    group: None,
                     broadcast: false,
                     color: prof.tab_color.as_deref().and_then(wt_term::Rgb::from_hex),
                     kind: TabKind::Terminal,
@@ -545,6 +802,7 @@ impl App {
                         focus: id,
                         zoomed: None,
                         custom_title: None,
+                        group: None,
                         broadcast: false,
                         color: prof.tab_color.as_deref().and_then(wt_term::Rgb::from_hex),
                         kind: TabKind::Terminal,
@@ -610,7 +868,30 @@ impl App {
         Notify::for_window(self.hwnd.0 as isize)
     }
 
-    /// The reader threads may post again: called when their wake-up is being served.
+    pub fn visible_output(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.notify.pending.load(Acquire)
+            || self.rects.iter().any(|(id, _)| self.panes.get(id).is_some_and(|p| p.notify.pending.load(Acquire)))
+    }
+
+    /// Drain notifications before reading the panes. A concurrent producer
+    /// can then signal again. Hidden output only needs a frame for UI changes.
+    pub fn flush_output(&mut self) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let mut visible = self.notify.pending.swap(false, AcqRel);
+        let mut any = visible;
+        for (id, p) in &self.panes {
+            if p.notify.pending.swap(false, AcqRel) {
+                any = true;
+                visible |= self.rects.iter().any(|(v, _)| id == v);
+            }
+        }
+        if !any {
+            return false;
+        }
+        self.process_events() || visible
+    }
+
     pub fn clear_wakes(&self) {
         self.notify.pending.store(false, std::sync::atomic::Ordering::Release);
         for p in self.panes.values() {
@@ -630,12 +911,14 @@ impl App {
             return None;
         }
         let tab = self.tabs.remove(ti);
+        self.marked.remove(&tab.id);
         let mut ids = Vec::new();
         tab.root.leaves(&mut ids);
         let panes: Vec<Pane> = ids.iter().filter_map(|id| self.panes.remove(id)).collect();
         self.drag_tab = None;
         self.pressed = Hit::None;
         self.hover = Hit::None;
+        self.pending_click = None;
         self.last_mouse_cell = None;
         if self.active > ti || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len().saturating_sub(1));
@@ -651,17 +934,21 @@ impl App {
         let Detached { mut tab, panes } = d;
         for mut p in panes {
             p.notify.hwnd.store(self.hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
-            p.selection = None;
-            p.sel_drag = SelDrag::None;
+            p.clear_selection();
             p.hover = None;
             p.find = None;
             self.panes.insert(p.id, p);
+        }
+        self.pending_fold = None;
+        if let Some(group) = &tab.group {
+            self.folded.remove(group);
         }
         tab.id = self.next_tab;
         self.next_tab += 1;
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = at;
+        self.pack_groups();
         self.drop_hint = None;
         self.relayout();
         self.process_events();
@@ -672,13 +959,90 @@ impl App {
     /// Is this point (client coordinates) on the strip a dragged tab can be dropped on?
     pub fn over_tab_strip(&self, x: f32, y: f32) -> bool {
         let slack = 10.0 * self.scale();
-        !self.fullscreen && x >= 0.0 && x < self.width && y >= -slack && y < self.titlebar_h() + slack
+        if self.fullscreen {
+            return false;
+        }
+        let c = self.content_rect();
+        match self.tab_edge() {
+            "left" => x >= 0. && x < c.x + slack && y >= c.y && y < self.height,
+            "right" => x >= c.w - slack && x < self.width && y >= c.y && y < self.height,
+            "bottom" => {
+                x >= 0. && x < self.width && y > self.height - self.tab_row_h() - self.header_height() - slack && y < self.height + slack
+            }
+            _ => x >= 0.0 && x < self.width && y >= -slack && y < self.titlebar_h() + slack,
+        }
     }
 
     /// The tab position a drop at `x` lands on.
-    pub fn drop_index(&self, x: f32) -> usize {
-        let l = self.tab_layout();
-        l.tabs.iter().position(|r| x < r.x + r.w / 2.0).unwrap_or(l.tabs.len())
+    pub fn drop_index(&self, x: f32, y: f32) -> usize {
+        self.drop_index_in(&self.tab_layout(), x, y)
+    }
+
+    pub(crate) fn drop_index_in(&self, l: &TabLayout, x: f32, y: f32) -> usize {
+        let mut end = 0;
+        for (i, tab) in l.tabs.iter().enumerate() {
+            let folded = self.folded_at(i);
+            let r = if tab.w > 0. {
+                tab
+            } else if folded {
+                let Some((_, r)) = l.headers.iter().find(|(idx, _)| *idx == i) else { continue };
+                r
+            } else {
+                continue;
+            };
+            if if self.vertical_tabs() { y < r.y + r.h / 2. } else { x < r.x + r.w / 2. } {
+                return i;
+            }
+            end = i + 1;
+            if folded {
+                while end < self.tabs.len() && self.tabs[end].group == self.tabs[i].group {
+                    end += 1;
+                }
+            }
+        }
+        end
+    }
+
+    // A slot is a boundary in the original strip, before removing the moving tabs.
+    pub fn place_tabs(&mut self, id: u32, whole: bool, slot: usize) {
+        let Some(source) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let group = source.group.clone();
+        if whole && group.is_none() {
+            return;
+        }
+        let moving = |t: &Tab| if whole { t.group == group } else { t.id == id };
+        self.place_block(moving, slot);
+        self.pack_groups();
+    }
+
+    pub(crate) fn place_block(&mut self, moving: impl Fn(&Tab) -> bool, slot: usize) {
+        let at = self.tabs.iter().take(slot).filter(|t| !moving(t)).count();
+        let selected = self.tabs[self.active].id;
+        let (block, mut rest): (Vec<_>, Vec<_>) = self.tabs.drain(..).partition(moving);
+        self.schedule_save();
+        rest.splice(at..at, block);
+        self.tabs = rest;
+        self.active = self.tabs.iter().position(|t| t.id == selected).unwrap();
+        self.hover = Hit::None;
+        self.dismiss_tab_hint();
+        self.invalidate();
+    }
+
+    fn choose_position(&mut self, id: u32, whole: bool) {
+        let Some(source) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let mut items = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.id == id || (whole && t.group == source.group) {
+                continue;
+            }
+            let group = t.group.as_ref().map_or(String::new(), |g| format!("{g} / "));
+            items.push((format!("{}   Before {group}{}", items.len() + 1, self.tab_title(i)), Cmd::PlaceBefore(id, whole, Some(t.id))));
+        }
+        items.push((format!("{}   At the end", items.len() + 1), Cmd::PlaceBefore(id, whole, None)));
+        let title =
+            if whole { format!("Move group  /  {}", source.group.as_deref().unwrap_or_default()) } else { "Move tab to position".into() };
+        self.overlay = Overlay::List { title, query: String::new(), show_input: true, items, sel: 0, anchor: None };
+        self.invalidate();
     }
 
     pub fn close_pane(&mut self, id: PaneId) {
@@ -686,10 +1050,14 @@ impl App {
             self.panes.remove(&id);
             return;
         };
+        if self.panes.len() == 1 && !crate::wnd::TEST_MODE.with(|t| t.get()) {
+            self.checkpoint(false);
+        }
         self.panes.remove(&id); // drops the PTY, killing the process
         let tab = self.tabs.remove(ti);
         match tab.root.clone().remove(id) {
             None => {
+                self.marked.remove(&tab.id);
                 if self.tabs.is_empty() {
                     self.quit = true;
                     self.request_close_window();
@@ -726,7 +1094,7 @@ impl App {
         for id in ids {
             self.panes.remove(&id);
         }
-        self.tabs.remove(ti);
+        self.marked.remove(&self.tabs.remove(ti).id);
         if self.active > ti || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
         }
@@ -761,6 +1129,7 @@ impl App {
         }
         let old = tab.focus;
         tab.focus = id;
+        self.schedule_save();
         // Focus-reporting apps care.
         for (pid, on) in [(old, false), (id, true)] {
             if let Some(p) = self.panes.get(&pid) {
@@ -770,6 +1139,216 @@ impl App {
             }
         }
         self.update_window_title();
+        self.invalidate();
+    }
+
+    // Preserve the order of first appearance and the order inside each category.
+    pub(crate) fn pack_groups(&mut self) {
+        if !self.tabs.iter().any(|t| t.group.is_some()) {
+            return;
+        }
+        let selected = self.tabs[self.active].id;
+        let mut first = std::collections::HashMap::new();
+        let keys: std::collections::HashMap<_, _> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, t.group.as_ref().map_or(i, |g| *first.entry(g.as_str()).or_insert(i))))
+            .collect();
+        self.tabs.sort_by_key(|t| keys[&t.id]);
+        self.active = self.tabs.iter().position(|t| t.id == selected).unwrap();
+    }
+    /// Collect members together without changing the active shell or pane focus.
+    pub(crate) fn collect_group(&mut self, name: &str) {
+        let Some(first) = self.tabs.iter().position(|t| t.group.as_deref() == Some(name)) else { return };
+        let selected = self.tabs[self.active].id;
+        self.schedule_save();
+        self.tabs[first..].sort_by_key(|t| t.group.as_deref() != Some(name));
+        self.active = self.tabs.iter().position(|t| t.id == selected).unwrap();
+        self.invalidate();
+    }
+
+    pub fn commit_name(&mut self, id: u32, target: &NameTarget, text: &str) {
+        if matches!(target, NameTarget::Session) {
+            self.save_session_name(text);
+            return;
+        }
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && t.kind == TabKind::Terminal) else { return };
+        let name = text.trim();
+        self.schedule_save();
+        match target {
+            NameTarget::Session => unreachable!(),
+            NameTarget::Tab => self.tabs[i].custom_title = (!name.is_empty()).then(|| name.to_owned()),
+            _ if name.is_empty() => {
+                self.toast("Enter a group name");
+                return;
+            }
+            NameTarget::Group(old) => {
+                if old != name && self.tabs.iter().any(|t| t.group.as_deref() == Some(name)) {
+                    self.toast("That group already exists");
+                    return;
+                }
+                for t in &mut self.tabs {
+                    if t.group.as_ref() == Some(old) {
+                        t.group = Some(name.into())
+                    }
+                }
+                if self.folded.remove(old) {
+                    self.folded.insert(name.into());
+                }
+                self.collect_group(name);
+            }
+        }
+        self.update_window_title();
+        self.invalidate();
+    }
+
+    pub fn open_groups(&mut self) {
+        self.dismiss_tab_hint();
+        if let Some(t) = self
+            .tabs
+            .iter()
+            .find(|t| self.marked.contains(&t.id))
+            .or_else(|| self.tabs.get(self.active))
+            .filter(|t| t.kind == TabKind::Terminal)
+        {
+            self.group_action(t.id, GroupAction::Menu);
+        } else {
+            let mut p = crate::sessions_ui::Panel::groups("Choose a terminal to manage".into());
+            for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| t.kind == TabKind::Terminal) {
+                p.tab(self.tab_title(i), t.group.as_deref(), "Manage", Cmd::Group(t.id, GroupAction::Menu));
+            }
+            self.overlay = p.open();
+            self.invalidate();
+        }
+    }
+
+    fn group_action(&mut self, id: u32, action: GroupAction) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && t.kind == TabKind::Terminal) else { return };
+        let group = self.tabs[i].group.clone();
+        match action {
+            GroupAction::Menu => {
+                let count = self.selected_ids(id).len();
+                let context = if count > 1 {
+                    format!("{count} tabs selected")
+                } else {
+                    format!("{}  \u{2022}  {}", group.as_deref().unwrap_or("Ungrouped"), self.tab_title(i))
+                };
+                let mut p = crate::sessions_ui::Panel::groups(context);
+                let command = |action| Cmd::Group(id, action);
+                if count > 1 {
+                    p.action("\u{E710}", format!("Group {count} tabs"), command(GroupAction::Create));
+                    p.action("\u{E8F1}", format!("Remove {count} from groups"), command(GroupAction::Join(None)));
+                } else {
+                    if group.is_some() {
+                        p.action("\u{E8A1}", "Add open tabs", command(GroupAction::AddTabs));
+                        p.action("\u{E710}", "New tab in group", command(GroupAction::NewTab));
+                        p.action("\u{E8F0}", "Move group", Cmd::ChoosePosition(id, true));
+                        p.action("\u{E8AC}", "Rename group", command(GroupAction::Rename));
+                        p.action("\u{E8F1}", "Remove tab from group", command(GroupAction::Join(None)));
+                    }
+                    p.action("\u{E8B7}", "New Group", command(GroupAction::Create));
+                    if group.is_some() {
+                        p.action("\u{E738}", "Ungroup all tabs", command(GroupAction::Ungroup));
+                    }
+                }
+                let mut groups = std::collections::BTreeMap::new();
+                for (idx, tab) in self.tabs.iter().enumerate().filter(|(_, t)| t.kind == TabKind::Terminal) {
+                    groups.entry(tab.group.as_ref()).or_insert_with(Vec::new).push((idx, tab.id));
+                }
+                let mut groups: Vec<_> = groups.into_iter().collect();
+                groups.sort_by_key(|(name, members)| (name.is_none(), members[0].0));
+                for (name, members) in groups {
+                    if let Some(group_name) = name {
+                        let n = members.len();
+                        p.entry(
+                            "\u{E8B7}",
+                            group_name.clone(),
+                            if n == 1 { "1 terminal".into() } else { format!("{n} terminals") },
+                            "Manage",
+                            Cmd::Group(members[0].1, GroupAction::Menu),
+                        );
+                    }
+                    for (idx, member) in members {
+                        p.tab(
+                            self.tab_title(idx),
+                            name.map(String::as_str),
+                            if idx == self.active { "Active" } else { "Switch" },
+                            Cmd::Group(member, GroupAction::Visit),
+                        );
+                    }
+                    if let Some(dest) = name.filter(|n| count > 1 || group.as_ref() != Some(*n)) {
+                        let label = if count > 1 { format!("Move {count} tabs to {dest}") } else { format!("Move this tab to {dest}") };
+                        p.entry("\u{E8B7}", label, "Change group".into(), "Move", command(GroupAction::Join(Some(dest.clone()))));
+                    }
+                }
+                self.overlay = p.open();
+            }
+            GroupAction::AddTabs => {
+                let Some(name) = group else { return };
+                let mut p = crate::sessions_ui::Panel::groups(format!("Add open tabs to {name}"));
+                p.action("\u{E73E}", "Done", Cmd::Group(id, GroupAction::Menu));
+                for (idx, tab) in
+                    self.tabs.iter().enumerate().filter(|(_, t)| t.kind == TabKind::Terminal && t.group.as_ref() != Some(&name))
+                {
+                    p.tab(
+                        self.tab_title(idx),
+                        tab.group.as_deref(),
+                        if tab.group.is_some() { "Move" } else { "Add" },
+                        Cmd::Group(id, GroupAction::Add(tab.id)),
+                    );
+                }
+                if p.rows.len() == 1 {
+                    self.toast("All open terminal tabs are in this group");
+                    return;
+                }
+                p.sel = 1;
+                self.overlay = p.open();
+            }
+            GroupAction::Add(member) => {
+                let Some(name) = group else { return };
+                self.assign_group(&[member], Some(name));
+                self.group_action(id, GroupAction::AddTabs);
+            }
+            GroupAction::Create => {
+                self.create_group(&self.selected_ids(id));
+            }
+            GroupAction::Rename => {
+                if let Some(name) = group {
+                    self.start_group_edit(id, name);
+                }
+            }
+            GroupAction::Join(name) => {
+                self.assign_group(&self.selected_ids(id), name);
+            }
+            GroupAction::Ungroup => {
+                for t in &mut self.tabs {
+                    if t.group == group {
+                        t.group = None
+                    }
+                }
+                self.relayout();
+            }
+            GroupAction::Visit => {
+                if let Some(name) = group {
+                    self.folded.remove(&name);
+                }
+                self.switch_tab(i);
+            }
+            GroupAction::NewTab => {
+                if let Some(name) = group {
+                    let n = self.tabs.len();
+                    let profile = self.panes.get(&self.tabs[i].focus).map(|p| p.eff.profile.guid.clone());
+                    let cwd = self.panes.get(&self.tabs[i].focus).and_then(|p| p.term.lock().unwrap().cwd.clone());
+                    self.new_tab(profile.as_deref(), cwd, None);
+                    if self.tabs.len() > n {
+                        self.folded.remove(&name);
+                        self.tabs[self.active].group = Some(name.clone());
+                        self.collect_group(&name);
+                    }
+                }
+            }
+        }
         self.invalidate();
     }
 
@@ -796,12 +1375,17 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: &str) {
+        self.arm_animation();
         self.toast = Some((msg.to_string(), Instant::now()));
         self.invalidate();
     }
 
     /// What to remember about the open tabs (see `session`).
     pub fn session(&self) -> crate::session::Session {
+        self.session_with_dirs(&Pane::recovery_dir)
+    }
+
+    pub(crate) fn session_with_dirs(&self, dir: &impl Fn(&Pane) -> Option<String>) -> crate::session::Session {
         let tabs = self
             .tabs
             .iter()
@@ -812,32 +1396,31 @@ impl App {
                 t.root.leaves(&mut leaves);
                 crate::session::SessionTab {
                     profile: pane.map(|p| p.eff.profile.guid.clone()).unwrap_or_default(),
-                    cwd: pane.and_then(|p| p.term.lock().unwrap().cwd.clone()),
+                    cwd: pane.and_then(dir),
                     title: t.custom_title.clone(),
+                    group: t.group.clone(),
                     color: t.color.map(|c| c.to_hex()),
-                    layout: if leaves.len() > 1 { Some(self.session_node(&t.root)) } else { None },
+                    layout: if leaves.len() > 1 { Some(self.session_node(&t.root, dir)) } else { None },
                     focus: leaves.iter().position(|l| *l == t.focus).unwrap_or(0),
                 }
             })
             .collect();
-        crate::session::Session { tabs, active: self.active }
+        let active = self.tabs.iter().take(self.active).filter(|t| t.kind == TabKind::Terminal).count();
+        crate::session::Session { tabs, active }
     }
 
-    fn session_node(&self, n: &Node) -> crate::session::SessionNode {
+    fn session_node(&self, n: &Node, dir: &impl Fn(&Pane) -> Option<String>) -> crate::session::SessionNode {
         use crate::session::SessionNode;
         match n {
             Node::Leaf(id) => {
                 let p = self.panes.get(id);
-                SessionNode::Leaf {
-                    profile: p.map(|p| p.eff.profile.guid.clone()).unwrap_or_default(),
-                    cwd: p.and_then(|p| p.term.lock().unwrap().cwd.clone()),
-                }
+                SessionNode::Leaf { profile: p.map(|p| p.eff.profile.guid.clone()).unwrap_or_default(), cwd: p.and_then(dir) }
             }
             Node::Split { axis, ratio, a, b } => SessionNode::Split {
                 axis: if *axis == Axis::Horizontal { "h" } else { "v" }.into(),
                 ratio: *ratio,
-                a: Box::new(self.session_node(a)),
-                b: Box::new(self.session_node(b)),
+                a: Box::new(self.session_node(a, dir)),
+                b: Box::new(self.session_node(b, dir)),
             },
         }
     }
@@ -848,7 +1431,7 @@ impl App {
         match n {
             SessionNode::Leaf { profile, cwd } => {
                 let prof = self.resolve_profile(if profile.is_empty() { None } else { Some(profile.as_str()) });
-                let cwd = cwd.clone().filter(|c| std::path::Path::new(c).is_dir());
+                let cwd = cwd.clone().filter(|c| crate::recovery::local_dir(c) && std::path::Path::new(c).is_dir());
                 self.spawn_pane(&prof, cwd, None, size).ok().map(Node::Leaf)
             }
             SessionNode::Split { axis, ratio, a, b } => {
@@ -876,7 +1459,7 @@ impl App {
             let n = self.tabs.len();
             let profile = if st.profile.is_empty() { None } else { Some(st.profile.as_str()) };
             // a directory that has since been deleted must not stop the tab from opening
-            let cwd = st.cwd.clone().filter(|c| std::path::Path::new(c).is_dir());
+            let cwd = st.cwd.clone().filter(|c| crate::recovery::local_dir(c) && std::path::Path::new(c).is_dir());
             let size = self.initial_size();
             let root = st.layout.as_ref().and_then(|l| self.restore_node(l, size));
             match root {
@@ -891,6 +1474,7 @@ impl App {
                         focus,
                         zoomed: None,
                         custom_title: None,
+                        group: None,
                         broadcast: false,
                         color,
                         kind: TabKind::Terminal,
@@ -903,11 +1487,13 @@ impl App {
             if self.tabs.len() > n {
                 let t = self.tabs.last_mut().unwrap();
                 t.custom_title = st.title.clone();
+                t.group = st.group.clone();
                 t.color = st.color.as_deref().and_then(wt_term::Rgb::from_hex);
             }
         }
         if self.tabs.len() > before {
             self.active = (before + s.active).min(self.tabs.len() - 1);
+            self.pack_groups();
             self.relayout();
             self.update_window_title();
             true
@@ -945,6 +1531,10 @@ impl App {
     }
 
     pub fn current_mods() -> Mods {
+        // Synthetic mouse messages must not inherit the user's keyboard state.
+        if crate::wnd::TEST_MODE.get() {
+            return Mods { shift: false, ctrl: false, alt: false };
+        }
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         let down = |vk: VIRTUAL_KEY| unsafe { (GetKeyState(vk.0 as i32) as u16 & 0x8000) != 0 };
         Mods { shift: down(VK_SHIFT), ctrl: down(VK_CONTROL), alt: down(VK_MENU) }
@@ -970,6 +1560,14 @@ impl App {
             Cmd::DuplicateProfile(id) => self.duplicate_profile_cmd(&id),
             Cmd::DeleteProfile(id) => self.delete_profile_cmd(&id),
             Cmd::ResetShortcuts => self.reset_shortcuts_cmd(),
+            Cmd::Recovery(action) => self.recovery_action(action),
+            Cmd::ConfirmRecovery(message, action) => {
+                self.overlay = Overlay::Confirm { message, yes: Cmd::Recovery(action) };
+                self.invalidate();
+            }
+            Cmd::ProfilesMenu => self.show_profile_flyout(true),
+            Cmd::GroupsMenu => self.open_groups(),
+            Cmd::DetectShells => self.scan_shells(true),
             Cmd::CheckUpdates => self.toast(crate::update::start(self.hwnd)),
             Cmd::About => {
                 self.toast(&format!("wt-rs {} - a terminal written in Rust, with its own console host", env!("CARGO_PKG_VERSION")))
@@ -1022,16 +1620,37 @@ impl App {
                 if keep < self.tabs.len() {
                     let t = self.tabs.remove(keep);
                     self.tabs = vec![t];
+                    self.marked.clear();
                     self.active = 0;
                 }
                 self.relayout();
                 self.update_window_title();
             }
+            Cmd::ChoosePosition(id, whole) => self.choose_position(id, whole),
+            Cmd::PlaceBefore(id, whole, before) => {
+                let at = match before {
+                    Some(target) => self.tabs.iter().position(|t| t.id == target),
+                    None => Some(self.tabs.len()),
+                };
+                if let Some(at) = at {
+                    self.place_tabs(id, whole, at)
+                }
+            }
+            Cmd::Group(id, action) => self.group_action(id, action),
+            Cmd::ResetTitle(id) => self.commit_name(id, &NameTarget::Tab, ""),
             Cmd::RenameTabAt(i) => {
-                if i < self.tabs.len() {
+                if self.tabs.get(i).is_some_and(|t| t.kind == TabKind::Terminal) {
+                    let id = self.tabs[i].id;
                     let cur = self.tab_title(i);
-                    self.overlay = Overlay::Rename { text: cur, tab: i };
-                    self.invalidate();
+                    if self.tabs_hidden() || self.fullscreen {
+                        self.overlay = Overlay::Rename { selected: true, text: cur, tab: id, target: NameTarget::Tab };
+                        self.invalidate();
+                    } else {
+                        if let Some(name) = &self.tabs[i].group {
+                            self.folded.remove(name);
+                        }
+                        self.start_inline_edit(id, NameTarget::Tab, cur);
+                    }
                 }
             }
             Cmd::TabColorMenu(i) => {
@@ -1048,6 +1667,7 @@ impl App {
             Cmd::SetTabColor(i, c) => {
                 if let Some(t) = self.tabs.get_mut(i) {
                     t.color = c;
+                    self.schedule_save();
                     self.invalidate();
                 }
             }
@@ -1055,7 +1675,15 @@ impl App {
                 if let Some(t) = self.tabs.get(i) {
                     let prof = self.panes.get(&t.focus).map(|p| p.eff.profile.guid.clone());
                     let cwd = self.panes.get(&t.focus).and_then(|p| p.term.lock().unwrap().cwd.clone());
+                    let group = t.group.clone();
+                    let n = self.tabs.len();
                     self.new_tab(prof.as_deref(), cwd, None);
+                    if self.tabs.len() > n {
+                        if let Some(name) = group {
+                            self.tabs[self.active].group = Some(name.clone());
+                            self.collect_group(&name);
+                        }
+                    }
                 }
             }
             Cmd::PasteConfirmed(text) => self.paste_text(&text, true),
@@ -1143,7 +1771,9 @@ impl App {
                 self.toast(if on { "Broadcasting input to all panes in this tab" } else { "Broadcast input off" });
             }
             ToggleFullscreen => crate::wnd::toggle_fullscreen(self),
-            Copy => self.copy_selection(),
+            Copy => {
+                self.copy_selection();
+            }
             Paste => self.paste(),
             SelectAll => {
                 if let Some(p) = self.focus_pane_mut() {
@@ -1152,6 +1782,7 @@ impl App {
                     let mut s = Selection::new(Point { row: lo, col: 0 }, SelMode::Cells);
                     s.head = Point { row: hi.saturating_sub(1), col: cols.saturating_sub(1) };
                     p.selection = Some(s);
+                    p.auto_copied = false;
                 }
                 self.invalidate();
             }
@@ -1218,6 +1849,7 @@ impl App {
             OpenSettings => crate::wnd::open_settings_file(self.hwnd),
             SettingsMenu => self.open_settings_tab(),
             CommandPalette => self.open_palette(),
+            TabPosition => self.open_layout(),
             RenameTab => self.run_cmd(Cmd::RenameTabAt(self.active)),
             TabColor => self.run_cmd(Cmd::TabColorMenu(self.active)),
             SendInput(s) => self.send_input(s.as_bytes()),
@@ -1244,7 +1876,7 @@ impl App {
         }
     }
 
-    pub fn copy_selection(&mut self) {
+    pub fn copy_selection(&mut self) -> bool {
         let text = self.focus_pane().and_then(|p| p.selection_text());
         if let Some(mut t) = text {
             if self.settings.trim_block_selection {
@@ -1252,13 +1884,26 @@ impl App {
             }
             if clipboard::set_text(self.hwnd, &t) {
                 self.toast("Copied");
+                return true;
+            }
+            self.toast("Clipboard busy. Your selection is still available.");
+        }
+        false
+    }
+
+    pub(crate) fn copy_and_clear(&mut self) {
+        if self.copy_selection() {
+            if let Some(p) = self.focus_pane_mut() {
+                p.clear_selection();
             }
         }
+        self.invalidate();
     }
 
     pub fn paste(&mut self) {
-        if let Some(t) = clipboard::get_text(self.hwnd) {
-            self.paste_text(&t, false);
+        match clipboard::get_text(self.hwnd) {
+            Some(t) if !t.is_empty() => self.paste_text(&t, false),
+            _ => self.toast("No clipboard text available"),
         }
     }
 
@@ -1350,7 +1995,11 @@ impl App {
         items.push(a("Close tab", CloseTab));
         items.push(a("Close other tabs", CloseOtherTabs));
         items.push(a("Duplicate tab", DuplicateTab));
+        items.push(a("Layout: move tab bar", TabPosition));
         items.push(a("Rename tab", RenameTab));
+        if let Some(tab) = self.tabs.get(self.active).filter(|t| t.kind == TabKind::Terminal) {
+            items.push(("Session groups: group tabs".into(), Cmd::Group(tab.id, GroupAction::Menu)));
+        }
         items.push(a("Set tab colour", TabColor));
         items.push(a("New window", NewWindow));
         items.push(a("Toggle pane zoom", TogglePaneZoom));
@@ -1373,6 +2022,9 @@ impl App {
         items.push(a("Reset font size", ResetZoom));
         items.push(a("Open settings file", OpenSettings));
         items.push(a("Settings", SettingsMenu));
+        items.push(("Sessions: restore, save or manage".into(), Cmd::Recovery(crate::recovery::Action::Menu)));
+        items.push(("Save session".into(), Cmd::Recovery(crate::recovery::Action::Save)));
+        items.push(("Resume last closed window".into(), Cmd::Recovery(crate::recovery::Action::Restore(String::new()))));
         items.push(("Check for updates".into(), Cmd::CheckUpdates));
         items.push(("Reload settings".into(), Cmd::ReloadSettings));
         for s in &self.settings.schemes {
@@ -1385,8 +2037,59 @@ impl App {
     }
 
     /// The new-tab dropdown: profiles (with their shortcuts), then Settings, Command palette and About.
-    pub fn open_profile_menu(&mut self) {
-        use crate::menu::{profile_icon, MenuIcon, MenuItem};
+    fn scan_shells(&mut self, manual: bool) {
+        self.announce_scan |= manual;
+        if self.shell_scan.is_none() {
+            self.last_scan = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let hwnd = self.hwnd.0 as isize;
+            self.shell_scan = std::thread::Builder::new()
+                .name("shell detection".into())
+                .spawn(move || {
+                    if tx.send(profiles::detect()).is_ok() {
+                        crate::wnd::post_event(hwnd, crate::wnd::SHELLS_READY);
+                    }
+                })
+                .ok()
+                .map(|_| rx);
+            if self.shell_scan.is_none() && manual {
+                self.toast("Could not start shell detection");
+            }
+        }
+    }
+    pub(crate) fn poll_shells(&mut self) {
+        if let Some(rx) = &self.shell_scan {
+            let result = rx.try_recv();
+            if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return;
+            }
+            self.shell_scan = None;
+            let announce = std::mem::take(&mut self.announce_scan);
+            let Ok(found) = result else {
+                if announce {
+                    self.toast("Shell detection failed")
+                }
+                return;
+            };
+            let before = self.settings.profiles.len();
+            self.settings.add_detected_profiles(found);
+            let count = self.settings.profiles.len() - before;
+            if count > 0 {
+                self.toast(&format!("Detected {count} new {}. Reopen the profile menu.", if count == 1 { "shell" } else { "shells" }));
+                self.invalidate();
+            } else if announce {
+                self.toast("No new shells found");
+            }
+        }
+    }
+
+    pub(crate) fn profile_menu_items(&mut self) -> Vec<crate::menu::MenuItem> {
+        self.poll_shells();
+        if self.last_scan.elapsed() >= Duration::from_secs(30) {
+            self.scan_shells(false);
+        }
+        self.dismiss_tab_hint();
+        use crate::menu::{profile_icon, MenuItem};
         let hues = self.chrome().hues;
         let mut items: Vec<MenuItem> = Vec::new();
         for (n, p) in self.settings.profiles.iter().filter(|p| !p.hidden).enumerate() {
@@ -1396,6 +2099,12 @@ impl App {
                 MenuItem::new(p.name.clone(), profile_icon(p, hue), Cmd::Act(Action::NewTab { profile: Some(p.guid.clone()) })).hint(hint),
             );
         }
+        items
+    }
+
+    pub fn open_profile_menu(&mut self) {
+        use crate::menu::{MenuIcon, MenuItem};
+        let mut items = self.profile_menu_items();
         items.push(MenuItem::separator());
         items.push(
             MenuItem::new("Settings", MenuIcon::Glyph("\u{E713}"), Cmd::Act(Action::SettingsMenu))
@@ -1405,52 +2114,103 @@ impl App {
             MenuItem::new("Command palette", MenuIcon::Glyph("\u{E721}"), Cmd::Act(Action::CommandPalette))
                 .hint(self.shortcut_for(&Action::CommandPalette)),
         );
+        items.push(MenuItem::new("Detect installed shells", MenuIcon::Glyph("\u{E72C}"), Cmd::DetectShells));
+        items.push(MenuItem::new("Saved sessions", MenuIcon::Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Menu)));
         items.push(MenuItem::new("Check for updates", MenuIcon::Glyph("\u{E895}"), Cmd::CheckUpdates));
         items.push(MenuItem::new("About", MenuIcon::Glyph("\u{E946}"), Cmd::About));
         let anchor = self.tab_layout().dropdown;
         self.open_menu(items, anchor);
+        self.fit_profile_menu();
+    }
+
+    // Empty strip space is HTCAPTION for left-button window dragging. Keep
+    // a separate title row and hidden-strip windows on the system menu.
+    pub fn empty_strip_at(&self, x: f32, y: f32) -> bool {
+        !self.tabs_hidden()
+            && self.over_tab_strip(x, y)
+            && (!self.separate_tab_row() || y >= self.caption_h())
+            && self.hit_test(x, y) == Hit::Caption
+    }
+
+    pub fn open_strip_menu(&mut self, x: f32, y: f32) {
+        use crate::menu::{MenuIcon::Glyph, MenuItem};
+        self.dismiss_tab_hint();
+        let action = |name, glyph, a: Action| {
+            let hint = self.shortcut_for(&a);
+            MenuItem::new(name, Glyph(glyph), Cmd::Act(a)).hint(hint)
+        };
+        let items = vec![
+            action("New tab", "\u{E710}", Action::NewTab { profile: None }),
+            MenuItem::new("New tab with profile", Glyph("\u{E756}"), Cmd::ProfilesMenu).hint("\u{203A}"),
+            action("New window", "\u{E8A7}", Action::NewWindow),
+            MenuItem::separator(),
+            MenuItem::new("Session groups", Glyph("\u{E8B7}"), Cmd::GroupsMenu).hint("\u{203A}"),
+            action("Tab position", "\u{E8A1}", Action::TabPosition),
+            MenuItem::new("Saved sessions", Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Menu)).hint("\u{203A}"),
+            MenuItem::separator(),
+            action("Settings", "\u{E713}", Action::SettingsMenu),
+        ];
+        self.open_menu(items, Rect::new(x, y, 0., 0.));
     }
 
     /// The tab context menu.
     pub fn open_tab_menu(&mut self, ti: usize, anchor: Rect) {
         use crate::menu::{MenuIcon, MenuItem};
-        let sc = |a: Action| self.shortcut_for(&a);
-        let items = vec![
-            MenuItem::new("Rename tab", MenuIcon::Glyph("\u{E8AC}"), Cmd::RenameTabAt(ti)).hint(sc(Action::RenameTab)),
-            MenuItem::new("Tab colour", MenuIcon::Glyph("\u{E790}"), Cmd::TabColorMenu(ti)).hint(sc(Action::TabColor)),
-            MenuItem::new("Duplicate tab", MenuIcon::Glyph("\u{E8C8}"), Cmd::DuplicateTabAt(ti)).hint(sc(Action::DuplicateTab)),
-            MenuItem::new("Move to new window", MenuIcon::Glyph("\u{E8A7}"), Cmd::MoveTabToNewWindow(ti)),
-            MenuItem::separator(),
-            MenuItem::new("Close tab", MenuIcon::Glyph("\u{E711}"), Cmd::CloseTabAt(ti)),
-            MenuItem::new("Close other tabs", MenuIcon::Glyph("\u{E8BB}"), Cmd::CloseOthersExcept(ti)),
-        ];
-        self.open_menu(items, anchor);
+        let Some(tab) = self.tabs.get(ti) else { return };
+        let id = tab.id;
+        let mut items = Vec::new();
+        let mut add = |label: &str, glyph, cmd, hint: &str| items.push(MenuItem::new(label, MenuIcon::Glyph(glyph), cmd).hint(hint));
+        if tab.kind == TabKind::Terminal {
+            add("Rename", "\u{E8AC}", Cmd::RenameTabAt(ti), "");
+            add("Colour", "\u{E790}", Cmd::TabColorMenu(ti), "");
+            add("Duplicate", "\u{E8C8}", Cmd::DuplicateTabAt(ti), "");
+            if tab.custom_title.is_some() {
+                add("Reset tab name", "\u{E7A7}", Cmd::ResetTitle(id), "");
+            }
+            add("Session groups", "\u{E8B7}", Cmd::Group(id, GroupAction::Menu), "\u{203A}");
+            if tab.group.is_some() {
+                add("New tab in group", "\u{E710}", Cmd::Group(id, GroupAction::NewTab), "");
+                add("Move group...", "\u{E8F1}", Cmd::ChoosePosition(id, true), "Shift + drag");
+            }
+        }
+        if self.tabs.len() > 1 {
+            add("Move tab...", "\u{E7C2}", Cmd::ChoosePosition(id, false), "Drag");
+        }
+        if self.can_detach(ti) && self.tabs.len() > 1 {
+            add("Move to new window", "\u{E8A7}", Cmd::MoveTabToNewWindow(ti), "");
+        }
+        add("Tab position", "\u{E8A1}", Cmd::Act(Action::TabPosition), &self.shortcut_for(&Action::TabPosition));
+        add("Close tab", "\u{E711}", Cmd::CloseTabAt(ti), "");
+        if self.tabs.len() > 1 {
+            add("Close other tabs", "\u{E8BB}", Cmd::CloseOthersExcept(ti), "");
+        }
+        self.overlay = Overlay::Menu { profiles: None, tab: Some(id), items, sel: 0, anchor };
+        self.invalidate();
     }
 
     // ------------------------------------------------------------------ settings reload
 
-    pub fn poll_settings(&mut self) {
-        let m = std::fs::metadata(Settings::settings_path()).and_then(|m| m.modified()).ok();
-        if m.is_some() && m != self.settings_mtime {
-            self.settings_mtime = m;
-            self.reload_settings(false);
-        }
+    pub fn reload_settings(&mut self, announce: bool) {
+        let loaded = Settings::load();
+        self.settings_mtime = std::fs::metadata(Settings::settings_path()).and_then(|m| m.modified()).ok();
+        self.apply_settings(loaded, announce);
     }
 
-    pub fn reload_settings(&mut self, announce: bool) {
-        let (new, warnings) = Settings::load();
-        self.settings_mtime = std::fs::metadata(Settings::settings_path()).and_then(|m| m.modified()).ok();
+    pub(crate) fn apply_settings(&mut self, (new, warnings): (Settings, Vec<String>), announce: bool) {
         if let Some(w) = warnings.first() {
             self.toast(w);
             return;
         }
         let (was_translucent, was_gpu, was_backdrop) = (self.is_translucent(), self.settings.render_gpu, self.settings.backdrop_kind());
+        let old_font = font_spec(&self.settings, self.zoom_pt);
         self.settings = new;
         crate::wnd::set_blink_timer(self.hwnd, self.settings.cursor_blink_rate);
         wt_conpty::set_reload_environment(self.settings.reload_environment_variables);
         self.bindings = build_bindings(&self.settings);
         let spec = font_spec(&self.settings, self.zoom_pt);
-        let _ = self.renderer.set_font(&spec);
+        if spec != old_font {
+            let _ = self.renderer.set_font(&spec);
+        }
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
             let guid = self.panes[&id].eff.profile.guid.clone();
@@ -1472,6 +2232,7 @@ impl App {
             self.release_target();
         }
         self.relayout();
+        self.update_window_title();
         if announce {
             self.toast("Settings reloaded");
         }
@@ -1480,7 +2241,9 @@ impl App {
     // ------------------------------------------------------------------ wake-up processing
 
     /// Handle side effects raised by terminals (bell, title, clipboard, notifications).
-    pub fn process_events(&mut self) {
+    pub fn process_events(&mut self) -> bool {
+        let mut directory_changed = false;
+        let mut progress_changed = false;
         let mut title_dirty = false;
         let mut toasts: Vec<String> = Vec::new();
         let mut clip: Option<Vec<u8>> = None;
@@ -1488,6 +2251,14 @@ impl App {
         let focus_id = self.focus_pane_id();
         for (id, p) in self.panes.iter_mut() {
             let mut t = p.term.lock().unwrap();
+            if p.last_cwd != t.cwd {
+                p.last_cwd.clone_from(&t.cwd);
+                directory_changed = true;
+            }
+            if t.progress != p.last_progress {
+                progress_changed = true;
+                p.last_progress = t.progress;
+            }
             if t.title_changed {
                 t.title_changed = false;
                 title_dirty = true;
@@ -1503,6 +2274,9 @@ impl App {
             if let Some((title, body)) = t.notification.take() {
                 toasts.push(if title.is_empty() { body } else { format!("{title}: {body}") });
             }
+        }
+        if directory_changed {
+            self.schedule_save();
         }
         if bell {
             self.ring_bell();
@@ -1523,6 +2297,7 @@ impl App {
         if let Some(p) = self.focus_pane_mut() {
             p.refresh_find();
         }
+        progress_changed || title_dirty || bell
     }
 
     fn ring_bell(&mut self) {

@@ -4,7 +4,7 @@ members = ["crates/wt-vt", "crates/wt-term", "crates/wt-conpty", "crates/wt-conf
 default-members = ["crates/wt-vt", "crates/wt-term", "crates/wt-conpty", "crates/wt-config", "crates/wt-condrv", "crates/wt"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.25"
 edition = "2021"
 publish = false
 license = "PolyForm-Noncommercial-1.0.0"

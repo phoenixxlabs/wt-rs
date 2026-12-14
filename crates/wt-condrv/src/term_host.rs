@@ -116,11 +116,16 @@ pub fn cell_to_console(c: &Cell) -> (u16, u16) {
 
 type Callback = Box<dyn Fn() + Send + Sync>;
 
+type Respond = Box<dyn Fn(&[u8]) + Send + Sync>;
+enum Replies {
+    Direct(Respond),
+    Server(Mutex<Vec<u8>>),
+}
+
 /// Connects the console server to a terminal emulator.
 pub struct TermHost {
     pub term: Arc<Mutex<Terminal>>,
-    #[allow(clippy::type_complexity)]
-    respond: Box<dyn Fn(&[u8]) + Send + Sync>,
+    replies: Replies,
     wake: Callback,
     on_gone: Callback,
 }
@@ -133,7 +138,30 @@ impl TermHost {
         respond: impl Fn(&[u8]) + Send + Sync + 'static,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> TermHost {
-        TermHost { term, respond: Box::new(respond), wake: Box::new(wake), on_gone: Box::new(|| {}) }
+        TermHost { term, replies: Replies::Direct(Box::new(respond)), wake: Box::new(wake), on_gone: Box::new(|| {}) }
+    }
+
+    /// A server owns the input lock during output. Calling a PTY writer from
+    /// that request would recursively lock the same server and block both threads.
+    pub fn for_server(term: Arc<Mutex<Terminal>>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { term, replies: Replies::Server(Mutex::default()), wake: Box::new(wake), on_gone: Box::new(|| {}) }
+    }
+
+    fn respond(&self, resp: Vec<u8>) {
+        if resp.is_empty() {
+            return;
+        }
+        match &self.replies {
+            Replies::Direct(f) => f(&resp),
+            Replies::Server(queue) => {
+                let mut pending = queue.lock().unwrap();
+                if pending.is_empty() {
+                    *pending = resp
+                } else {
+                    pending.extend(resp)
+                }
+            }
+        }
     }
 
     pub fn on_all_clients_gone(mut self, f: impl Fn() + Send + Sync + 'static) -> TermHost {
@@ -143,15 +171,19 @@ impl TermHost {
 }
 
 impl ConsoleHost for TermHost {
+    fn take_replies(&self) -> Vec<u8> {
+        match &self.replies {
+            Replies::Direct(_) => Vec::new(),
+            Replies::Server(q) => std::mem::take(&mut *q.lock().unwrap()),
+        }
+    }
     fn output(&self, bytes: &[u8]) {
         let resp = {
             let mut t = self.term.lock().unwrap();
             t.advance(bytes);
             t.take_responses()
         };
-        if !resp.is_empty() {
-            (self.respond)(&resp);
-        }
+        self.respond(resp);
         (self.wake)();
     }
 
@@ -216,9 +248,7 @@ impl ConsoleHost for TermHost {
             t.advance_primary(bytes);
             t.take_responses()
         };
-        if !resp.is_empty() {
-            (self.respond)(&resp);
-        }
+        self.respond(resp);
         (self.wake)();
     }
 

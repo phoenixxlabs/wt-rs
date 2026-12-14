@@ -60,6 +60,9 @@ fn wait_for(app: &mut App, id: u32, needle: &str, ms: u64) -> bool {
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end {
         pump(app, 50);
+        if !app.panes.contains_key(&id) {
+            return false;
+        }
         if screen_text(app, id).contains(needle) {
             return true;
         }
@@ -152,6 +155,7 @@ impl Report {
 }
 
 pub fn run(out: &str) -> Result<String, String> {
+    crate::wnd::TEST_MODE.set(true);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -177,6 +181,7 @@ pub fn run(out: &str) -> Result<String, String> {
     let notify = Notify::new();
     notify.hwnd.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
     let mut app = App::new(hwnd, settings, 96.0, notify, vec![])?;
+    app.recovery.off = true;
     app.width = 1100.0;
     app.height = 640.0;
     let cmd_profile = app.settings.profiles.iter().find(|p| p.name == "Command Prompt").map(|p| p.guid.clone());
@@ -187,6 +192,27 @@ pub fn run(out: &str) -> Result<String, String> {
     app.new_tab(cmd_profile.as_deref(), None, None);
     r.check("first tab created", app.tabs.len() == 1 && app.panes.len() == 1);
     let p1 = app.tabs[0].focus;
+    // Hold the parser until the maintenance tick returns. A blocking lock
+    // would time out here and leave the whole window unable to take input.
+    {
+        let term = app.panes[&p1].term.clone();
+        let (locked, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _guard = term.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        ready.recv().unwrap();
+        let enabled = app.settings.session_recovery;
+        app.settings.session_recovery = true;
+        app.recovery.off = false;
+        app.maintenance(crate::recovery::SAVE);
+        app.recovery.off = true;
+        app.settings.session_recovery = enabled;
+        let _ = release.send(());
+        r.check("maintenance skips a busy terminal without blocking input", writer.join().unwrap());
+    }
     pump(&mut app, 800);
     app.send_input(b"echo marker-one && ver\r");
     r.check("shell output reaches the grid", wait_for(&mut app, p1, "marker-one", 6000));
@@ -267,6 +293,37 @@ pub fn run(out: &str) -> Result<String, String> {
     r.check("hit test: empty title bar is draggable", app.hit_test(tl.dropdown.x + tl.dropdown.w + 60.0, 10.0) == Hit::Caption);
     r.check("hit test: below title bar is not chrome", app.hit_test(300.0, 200.0) == Hit::None);
 
+    let full = "A long title with spaces and \u{65e5}\u{672c}\u{8a9e} / ".repeat(5);
+    app.tabs[0].custom_title = Some(full.clone());
+    let tab = app.tab_layout().tabs[0];
+    app.on_mouse_move(tab.x + 20.0, tab.y + 8.0);
+    r.check("title hint waits for dwell", app.visible_tab_hint().is_none());
+    if let Some((_, since, _)) = &mut app.tab_hint {
+        *since -= std::time::Duration::from_secs(1);
+    }
+    app.tick_tab_hint();
+    r.check("inactive tab shows complete Unicode title", app.visible_tab_hint() == Some((0, full)));
+    app.on_mouse_move(300.0, 200.0);
+    r.check("leaving tab dismisses hint", app.visible_tab_hint().is_none());
+    app.tabs[0].custom_title = None;
+
+    for edge in ["left", "right", "bottom", "top"] {
+        app.settings.tab_position = edge.into();
+        app.relayout();
+        let bar = app.tab_layout();
+        let c = app.content_rect();
+        let tab = bar.tabs[1];
+        let (x, y) = (tab.x + 12., tab.y + 10.);
+        r.check(
+            &format!("{edge} strip, drop and client bounds"),
+            app.hit_test(x, y) == Hit::Tab(1)
+                && app.over_tab_strip(x, y)
+                && app.drop_index(x, y) == 1
+                && !c.contains(x, y)
+                && app.hit_test(bar.plus.x + 5., bar.plus.y + 5.) == Hit::NewTab,
+        );
+    }
+
     // --- scrollback + scrolling
     app.send_input(b"for /L %i in (1,1,200) do @echo line-%i\r");
     wait_for(&mut app, p4, "line-200", 8000);
@@ -279,6 +336,10 @@ pub fn run(out: &str) -> Result<String, String> {
     app.run_action(Action::ScrollToBottom);
     r.check("scroll to bottom", app.panes[&p4].term.lock().unwrap().display_offset == 0);
 
+    app.on_wheel(40, 500., 300.);
+    r.check("precision wheel moves one row", app.panes[&p4].term.lock().unwrap().display_offset == 1);
+    app.on_wheel(-40, 500., 300.);
+    r.check("reverse precision wheel returns to bottom", app.panes[&p4].term.lock().unwrap().display_offset == 0);
     // --- find
     app.run_action(Action::Find);
     for c in "line-15".chars() {
@@ -381,6 +442,221 @@ pub fn run(out: &str) -> Result<String, String> {
         r.check("Automatic restores the scheme colour", app.tab_hue(&app.chrome(), 1) == auto1);
     }
 
+    // A shell OSC title must not displace the explicit tab or profile name.
+    let first = app.tabs[0].id;
+    let second = app.tabs[1].id;
+    let pane = app.tabs[0].focus;
+    let saved = app.panes[&pane].eff.profile.tab_title.clone();
+    app.panes.get_mut(&pane).unwrap().eff.profile.tab_title = Some("Build profile".into());
+    app.panes[&pane].term.lock().unwrap().advance(b"\x1b]0;cmd.exe\x07");
+    r.check("custom name overrides shell and profile", app.tab_title(0) == "renamed");
+    app.run_cmd(Cmd::ResetTitle(first));
+    r.check("reset name reveals profile override", app.tab_title(0) == "Build profile");
+    app.panes.get_mut(&pane).unwrap().eff.profile.tab_title = saved;
+    app.commit_name(first, &NameTarget::Tab, "renamed");
+    app.switch_tab(0);
+    let g = app.groups_button();
+    app.on_mouse_down(MouseButton::Left, g.x + 12., g.h / 2.);
+    app.on_mouse_up(MouseButton::Left, g.x + 12., g.h / 2.);
+    r.check("Groups caption opens session groups", matches!(&app.overlay,Overlay::Sessions(p) if p.groups));
+    app.on_key_down(VK_RETURN_U16);
+    app.on_char(13, false);
+    r.check(
+        "picker creates New Group without prompting",
+        matches!(app.overlay, Overlay::None) && app.tabs[0].group.as_deref() == Some("New Group"),
+    );
+    app.run_cmd(Cmd::Group(app.tabs[0].id, GroupAction::Rename));
+    for c in "PhoenixxLabs".chars() {
+        app.on_char(c as u16, false);
+    }
+    app.on_key_down(VK_RETURN_U16);
+    app.on_char(13, false);
+    r.check("create named group from picker", app.tabs[0].group.as_deref() == Some("PhoenixxLabs"));
+    let focus = app.tabs[app.active].id;
+    app.open_groups();
+    app.on_key_down(VK_RETURN_U16);
+    app.on_char(13, false);
+    r.check(
+        "add open tabs picker targets second tab",
+        matches!(&app.overlay,Overlay::Sessions(p) if matches!(p.rows[1].cmd,Cmd::Group(_,GroupAction::Add(id)) if id==second)),
+    );
+    app.on_key_down(VK_RETURN_U16);
+    app.on_char(13, false);
+    app.open_groups();
+    r.check("group directory lists both members",matches!(&app.overlay,Overlay::Sessions(p) if p.rows.iter().filter(|row|matches!(row.cmd,Cmd::Group(_,GroupAction::Visit))).count()==2));
+    render_png(&app, 1100, 640, &format!("{}.groups.png", out.trim_end_matches(".png")))?;
+    if let Overlay::Sessions(p) = &app.overlay {
+        let l = p.layout(&app);
+        let member = l.rows[p.actions + 1].1;
+        let (tx, ty) = (member.x + 90., member.y + member.h / 2.);
+        app.on_mouse_down(MouseButton::Left, tx, ty);
+        app.on_mouse_up(MouseButton::Left, tx, ty);
+        r.check(
+            "directory terminal title opens inline editor",
+            app.double_click_name(tx, ty)
+                && matches!(&app.overlay,Overlay::InlineEdit(e) if e.id==first && e.panel.is_some() && matches!(e.target,NameTarget::Tab)),
+        );
+        app.on_mouse_up(MouseButton::Left, tx, ty);
+        app.on_char('Z' as u16, false);
+        app.on_key_down(VK_ESCAPE_U16);
+        app.on_char(27, false);
+        app.tick_fold(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        r.check(
+            "Escape cancels terminal rename without switching or closing directory",
+            app.tab_title(0) == "renamed" && app.tabs[app.active].id == focus && matches!(app.overlay, Overlay::Sessions(_)),
+        );
+        let rect = l.rows.iter().find(|(i, _)| matches!(&app.overlay,Overlay::Sessions(p) if *i==p.actions)).unwrap().1;
+        let (x, y) = (rect.x + 48. * app.scale(), rect.y + rect.h * 0.75);
+        app.on_mouse_down(MouseButton::Left, x, y);
+        app.on_mouse_up(MouseButton::Left, x, y);
+        r.check("double click directory group name", app.double_click_name(x, y));
+        r.check(
+            "directory editor stays in the folder row",
+            matches!(&app.overlay,Overlay::InlineEdit(e) if e.panel.is_some() && app.pending_fold.is_none()),
+        );
+        app.on_mouse_up(MouseButton::Left, x, y);
+        app.on_char('Z' as u16, false);
+        app.on_key_down(VK_ESCAPE_U16);
+        app.on_char(27, false);
+        r.check("escape leaves group name unchanged", app.tabs[..2].iter().all(|t| t.group.as_deref() == Some("PhoenixxLabs")));
+        app.open_groups();
+        for folded in [true, false] {
+            app.on_mouse_down(MouseButton::Left, x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+            app.flush_fold();
+            r.check(
+                "directory click toggles children",
+                matches!(&app.overlay,Overlay::Sessions(p) if p.visible(&app).len()==p.actions+if folded{1}else{3}),
+            );
+        }
+        app.on_mouse_down(MouseButton::Right, x, y);
+        app.on_mouse_up(MouseButton::Right, x, y);
+        r.check("directory group context menu", matches!(app.overlay, Overlay::Menu { .. }));
+    }
+    app.on_key_down(VK_ESCAPE_U16);
+    app.on_char(27, false);
+    r.check(
+        "join group preserves active terminal and matches accent",
+        app.tabs[app.active].id == focus && app.tab_hue(&app.chrome(), 0) == app.tab_hue(&app.chrome(), 1),
+    );
+    {
+        app.open_groups();
+        for c in "PHOENIXX".chars() {
+            app.on_char(c as u16, false);
+        }
+        r.check("group search matches both members by group name", matches!(&app.overlay,Overlay::Sessions(p) if p.visible(&app).len()==3));
+        app.on_key_down(VK_ESCAPE_U16);
+        let dir = std::env::temp_dir().join(format!(
+            "wt-library-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        app.session_library(&dir, false);
+        r.check("empty library keeps save available",matches!(&app.overlay,Overlay::Sessions(p) if p.rows.len()==p.actions && p.rows.iter().any(|row|matches!(row.cmd,Cmd::Recovery(crate::recovery::Action::Save)))));
+        for name in ["frontend", "build-tools", "release-review"] {
+            crate::recovery::save_named(&dir, name, &app.session()).map_err(|e| e.to_string())?;
+        }
+        app.session_library(&dir, false);
+        render_png(&app, 1100, 640, &format!("{}.saved.png", out.trim_end_matches(".png")))?;
+        r.check(
+            "saved session metadata shows tab count",
+            matches!(&app.overlay,Overlay::Sessions(p) if p.rows.iter().filter(|row|row.detail.contains("2 tabs")).count()==3),
+        );
+        let (w, h) = (app.width, app.height);
+        app.width = 360.;
+        app.height = 202.;
+        app.on_wheel(-120, 150., 140.);
+        r.check("compact library scrolls and stays in bounds",matches!(&app.overlay,Overlay::Sessions(p) if {let l=p.layout(&app);l.first==1 && l.rows.iter().all(|(_,b)|b.x+b.w<=app.width && b.y+b.h<=app.height)}));
+        app.width = w;
+        app.height = h;
+        app.session_library(&dir, true);
+        for c in "build".chars() {
+            app.on_char(c as u16, false);
+        }
+        if let Overlay::Sessions(p) = &app.overlay {
+            let l = p.layout(&app);
+            if let Some((_, b)) = l.rows.first() {
+                app.on_mouse_down(MouseButton::Left, b.x + 8., b.y + 8.);
+                app.on_mouse_up(MouseButton::Left, b.x + 8., b.y + 8.);
+            }
+        }
+        r.check(
+            "filtered delete asks for confirmation for the selected save",
+            matches!(&app.overlay,Overlay::Confirm{message,..} if message.contains("build-tools")),
+        );
+        app.on_key_down(VK_ESCAPE_U16);
+        r.check("cancel preserves all saved sessions", std::fs::read_dir(&dir).is_ok_and(|files| files.count() == 3));
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    app.commit_name(first, &NameTarget::Group("PhoenixxLabs".into()), "Development");
+    r.check("group rename reaches every member", app.tabs[..2].iter().all(|t| t.group.as_deref() == Some("Development")));
+    app.commit_name(first, &NameTarget::Group("Development".into()), "PhoenixxLabs");
+    let handoff: Vec<Tab> = serde_json::from_slice(&serde_json::to_vec(&app.tabs).unwrap()).unwrap();
+    r.check(
+        "live handoff preserves groups and custom names",
+        handoff[0].custom_title.as_deref() == Some("renamed") && handoff[..2].iter().all(|t| t.group.as_deref() == Some("PhoenixxLabs")),
+    );
+    app.open_tab_menu(0, app.tab_layout().tabs[0]);
+    render_png(&app, 1100, 640, &format!("{}.context.png", out.trim_end_matches(".png")))?;
+    let (w, h) = (app.width, app.height);
+    app.width = 360.;
+    app.height = 220.;
+    let menu = app.menu_layout().unwrap();
+    r.check(
+        "compact menu fits and all actions are reachable",
+        menu.panel.y + menu.panel.h <= app.height
+            && menu.rows.iter().enumerate().all(|(i, row)| app.menu_item_at(row.x + row.w / 2., row.y + row.h / 2.) == Some(i)),
+    );
+    render_png(&app, 360, 220, &format!("{}.compact.png", out.trim_end_matches(".png")))?;
+    app.width = w;
+    app.height = h;
+    app.overlay = Overlay::None;
+    for edge in ["left", "right", "bottom", "top"] {
+        app.settings.tab_position = edge.into();
+        app.relayout();
+        let tab = app.tab_layout().tabs[0];
+        app.on_mouse_move(tab.x + 15., tab.y + 12.);
+        if let Some((_, since, _)) = &mut app.tab_hint {
+            *since -= std::time::Duration::from_secs(1);
+        }
+        app.tick_tab_hint();
+        r.check(&format!("{edge} grouped title hint"), app.visible_tab_hint() == Some((0, "PhoenixxLabs\nrenamed".into())));
+        render_png(&app, 1100, 640, &format!("{}.group-{edge}.png", out.trim_end_matches(".png")))?;
+        app.dismiss_tab_hint();
+        let l = app.tab_layout();
+        let (x, y) = if app.vertical_tabs() {
+            (tab.x + tab.w / 2., app.height - 16.)
+        } else {
+            (l.dropdown.x + l.dropdown.w + 12., tab.y + tab.h / 2.)
+        };
+        r.check(
+            &format!("{edge} empty strip recognises context click"),
+            app.empty_strip_at(x, y) && !app.empty_strip_at(tab.x + 15., tab.y + 12.),
+        );
+        app.open_strip_menu(x, y);
+        let panel = app.menu_layout().unwrap().panel;
+        r.check(
+            &format!("{edge} strip menu fits"),
+            panel.x >= 0. && panel.y >= 0. && panel.x + panel.w <= app.width && panel.y + panel.h <= app.height,
+        );
+        render_png(&app, 1100, 640, &format!("{}.strip-{edge}.png", out.trim_end_matches(".png")))?;
+        app.overlay = Overlay::None;
+        let destination = app.tab_layout().tabs[1];
+        let (x, y) = (destination.x + destination.w * 0.85, destination.y + destination.h * 0.85);
+        app.on_mouse_down(MouseButton::Left, tab.x + 15., tab.y + 12.);
+        app.on_mouse_move(x, y);
+        r.check(
+            &format!("{edge} previews insertion before release"),
+            app.drag_tab.is_some_and(|d| d.slot == Some(2)) && app.tabs[0].id == first,
+        );
+        app.on_mouse_up(MouseButton::Left, x, y);
+        r.check(
+            &format!("{edge} drag retains active shell and group"),
+            app.tabs[1].id == first && app.active == 1 && app.tabs[1].group.as_deref() == Some("PhoenixxLabs"),
+        );
+        app.run_cmd(Cmd::PlaceBefore(first, false, Some(second)));
+    }
     // --- remembering tabs (restoreLayout)
     {
         let s = app.session();
@@ -399,6 +675,305 @@ pub fn run(out: &str) -> Result<String, String> {
             "restored tab keeps its title and colour",
             app.tabs[n0].custom_title.as_deref() == Some("renamed") && app.tabs[n0 + 1].color == wt_term::Rgb::from_hex("#6E56CF"),
         );
+        r.check("restored group keeps both named members", app.tabs[n0..n0 + 2].iter().all(|t| t.group.as_deref() == Some("PhoenixxLabs")));
+        app.run_cmd(Cmd::Group(second, GroupAction::Join(None)));
+        r.check(
+            "removing one member preserves its shell and other members",
+            app.tabs.last().is_some_and(|t| t.id == second && t.group.is_none()) && app.tabs[0].group.is_some(),
+        );
+        app.place_tabs(second, false, 1);
+        let original: Vec<_> = app.tabs.iter().map(|t| t.id).collect();
+        let active_id = app.tabs[app.active].id;
+        app.run_cmd(Cmd::ChoosePosition(first, true));
+        app.on_key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_END.0);
+        app.on_key_down(VK_RETURN_U16);
+        app.on_char(13, false);
+        r.check(
+            "move group collects scattered members and preserves focus",
+            app.tabs[0].id == second
+                && app.tabs[1].id == first
+                && app.tabs[app.active].id == active_id
+                && app.tabs[1..].iter().map(|t| t.id).eq(original[..original.len() - 1].iter().copied()),
+        );
+        let from = app.tab_layout().headers[0].1;
+        let to = app.tab_layout().tabs[0];
+        app.on_mouse_down(MouseButton::Left, from.x + 12., from.y + 12.);
+        r.check("header drag targets entire group", app.drag_tab.is_some_and(|d| d.group));
+        app.on_mouse_move(to.x + 8., to.y + 12.);
+        app.on_mouse_up(MouseButton::Left, to.x + 8., to.y + 12.);
+        r.check("group drag brings all members to front", app.tabs[0].id == first && app.tabs.last().unwrap().id == second);
+        app.run_cmd(Cmd::PlaceBefore(first, true, None));
+        app.run_cmd(Cmd::PlaceBefore(first, false, Some(second)));
+        r.check("individual placement keeps member order", app.tabs.iter().map(|t| t.id).eq(original));
+        app.run_cmd(Cmd::Group(first, GroupAction::Ungroup));
+        r.check("ungrouping leaves all terminals open", app.tabs.len() == n0 * 2 && app.tabs.iter().all(|t| t.group.is_none()));
+        app.toast = None;
+        for edge in ["left", "right", "bottom", "top"] {
+            app.settings.tab_position = edge.into();
+            app.settings.sidebar_width = match edge {
+                "left" => 96,
+                "right" => 450,
+                _ => 212,
+            };
+            app.relayout();
+            let before: Vec<_> = app.tabs.iter().map(|t| (t.id, t.focus)).collect();
+            app.switch_tab(0);
+            let mark = |app: &mut App, i: usize| {
+                app.begin_tab_drag(i, true, false, (0., 0.));
+                app.on_mouse_up(MouseButton::Left, 0., 0.);
+            };
+            mark(&mut app, 2);
+            r.check(
+                &format!("{edge} Ctrl selects nonadjacent sessions"),
+                app.marked.len() == 2 && app.marked.contains(&before[0].0) && app.marked.contains(&before[2].0),
+            );
+            let drag_button = |app: &mut App, button: usize| {
+                let from = app.tab_layout().tabs[0];
+                app.on_mouse_down(MouseButton::Left, from.x + 12., from.y + 12.);
+                let dest = app.group_buttons(app.drag_tab.unwrap())[button];
+                let (x, y) = (dest.x + dest.w / 2., dest.y + dest.h / 2.);
+                app.on_mouse_move(x, y);
+                app.on_mouse_up(MouseButton::Left, x, y);
+            };
+            drag_button(&mut app, 0);
+            r.check(
+                &format!("{edge} instant group creation"),
+                matches!(app.overlay, Overlay::None)
+                    && app.tabs[..2].iter().all(|t| t.group.as_deref() == Some("New Group"))
+                    && app.marked.is_empty(),
+            );
+            let l = app.tab_layout();
+            let (_, badge) = l.headers[0];
+            r.check(&format!("{edge} category leaves profile dropdown aligned"), l.dropdown.h == l.plus.h && l.dropdown.y == l.plus.y);
+            let source = l.tabs[2];
+            app.on_mouse_down(MouseButton::Left, source.x + 10., source.y + 10.);
+            app.on_mouse_move(badge.x + 8., badge.y + 9.);
+            r.check(
+                &format!("{edge} header accepts terminal drops"),
+                app.drag_tab.is_some_and(|d| d.target == Some(GroupDrop::On(before[0].0))),
+            );
+            app.drag_tab = None;
+            app.pressed = Hit::None;
+            app.switch_tab(0);
+            r.check(
+                &format!("{edge} one header above two terminals"),
+                l.headers.len() == 1
+                    && badge.y + badge.h <= l.tabs[0].y
+                    && if app.vertical_tabs() {
+                        l.tabs[0].x > badge.x && l.tabs[1].y > l.tabs[0].y
+                    } else {
+                        badge.w >= l.tabs[0].w + l.tabs[1].w
+                    },
+            );
+            if edge == "left" {
+                let width = app.settings.sidebar_width;
+                app.settings.sidebar_width = 228;
+                app.relayout();
+                render_png(&app, 1100, 640, &format!("{}.sidebar.png", out.trim_end_matches(".png")))?;
+                app.settings.sidebar_width = width;
+                app.relayout();
+            }
+            render_png(&app, 1100, 640, &format!("{}.tree-{edge}.png", out.trim_end_matches(".png")))?;
+            let (x, y) = (badge.x + 30., badge.y + 10.);
+            let prior = app.active;
+            for (member, queued) in [(0, false), (1, true)] {
+                app.switch_tab(2);
+                let t = app.tab_layout().tabs[member];
+                if queued {
+                    app.on_mouse_down(MouseButton::Left, x, y);
+                    app.on_mouse_up(MouseButton::Left, x, y);
+                }
+                let (tx, ty) = (t.x + t.w * 0.4, t.y + t.h * 0.5);
+                app.on_mouse_down(MouseButton::Left, tx, ty);
+                app.on_mouse_up(MouseButton::Left, tx, ty);
+                app.tick_fold(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                r.check(
+                    &format!("{edge} switch from outside group to member {member} keeps both tabs visible"),
+                    app.active == member && app.pending_fold.is_none() && app.tab_layout().tabs[..2].iter().all(|r| r.w > 0.),
+                );
+                app.folded.clear();
+            }
+            app.switch_tab(prior);
+            let active = app.tabs[app.active].id;
+            let click = |app: &mut App| {
+                app.on_mouse_down(MouseButton::Left, x, y);
+                app.on_mouse_up(MouseButton::Left, x, y);
+                app.tick_fold(std::time::Instant::now() + std::time::Duration::from_secs(10));
+            };
+            click(&mut app);
+            let closed = app.tab_layout();
+            r.check(
+                &format!("{edge} single click hides only members and retains active shell"),
+                closed.headers.len() == 1
+                    && closed.tabs[..2].iter().all(|r| r.w == 0.)
+                    && closed.tabs[2].w > 0.
+                    && app.tabs[app.active].id == active
+                    && app.tabs.len() == before.len()
+                    && app.tabs.iter().all(|t| before.contains(&(t.id, t.focus))),
+            );
+            if edge == "right" {
+                render_png(&app, 1100, 640, &format!("{}.collapsed.png", out.trim_end_matches(".png")))?;
+            }
+            app.on_mouse_down(MouseButton::Left, x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+            app.double_click_name(x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+            let field = app.group_text_rect(closed.headers[0].1, false);
+            app.on_mouse_down(MouseButton::Left, field.x + 1., field.y + 8.);
+            app.on_mouse_up(MouseButton::Left, field.x + 1., field.y + 8.);
+            app.on_char('Z' as u16, false);
+            r.check(
+                &format!("{edge} caret edits closed group in place"),
+                matches!(&app.overlay,Overlay::InlineEdit(e) if e.text=="ZNew Group"),
+            );
+            app.on_key_down(VK_ESCAPE_U16);
+            app.on_char(27, false);
+            r.check(
+                &format!("{edge} escape retains collapsed state"),
+                app.folded_at(0) && app.tabs[0].group.as_deref() == Some("New Group"),
+            );
+            click(&mut app);
+            r.check(&format!("{edge} second single click expands group"), app.tab_layout().tabs[..2].iter().all(|r| r.w > 0.));
+            app.on_mouse_down(MouseButton::Right, x, y);
+            app.on_mouse_up(MouseButton::Right, x, y);
+            r.check(&format!("{edge} group context menu"),matches!(&app.overlay,Overlay::Menu{items,..} if matches!(items[0].cmd,Some(Cmd::Group(_,GroupAction::Rename))) && items.iter().any(|item|matches!(item.cmd,Some(Cmd::Group(_,GroupAction::Ungroup))))));
+            app.on_key_down(VK_ESCAPE_U16);
+            app.on_char(27, false);
+            app.on_mouse_down(MouseButton::Left, x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+            r.check(&format!("{edge} double click group header"), app.double_click_name(x, y));
+            app.on_mouse_up(MouseButton::Left, x, y);
+            app.tick_fold(std::time::Instant::now() + std::time::Duration::from_secs(10));
+            r.check(
+                &format!("{edge} double click selects inline name without folding"),
+                matches!(&app.overlay,Overlay::InlineEdit(e) if e.selected && e.text=="New Group" && e.panel.is_none())
+                    && app.folded.is_empty(),
+            );
+            if edge == "right" {
+                render_png(&app, 1100, 640, &format!("{}.editing.png", out.trim_end_matches(".png")))?;
+            }
+            for c in "Work".chars() {
+                app.on_char(c as u16, false);
+            }
+            app.on_key_down(VK_RETURN_U16);
+            app.on_char(13, false);
+            r.check(
+                &format!("{edge} creates group in strip order"),
+                app.tabs[..2].iter().all(|t| t.group.as_deref() == Some("Work")) && app.tabs[1].id == before[2].0 && app.marked.is_empty(),
+            );
+            let tab = app.tab_layout().tabs[1];
+            let (tx, ty) = (tab.x + 15., tab.y + tab.h / 2.);
+            let id = app.tabs[1].id;
+            let old_title = app.tabs[1].custom_title.clone();
+            app.on_mouse_down(MouseButton::Left, tx, ty);
+            app.on_mouse_up(MouseButton::Left, tx, ty);
+            r.check(&format!("{edge} double click terminal title selects full name"),app.double_click_name(tx,ty) && matches!(&app.overlay,Overlay::InlineEdit(e) if e.id==id && e.selected && e.text==app.tab_title(1) && matches!(e.target,NameTarget::Tab)));
+            app.on_mouse_up(MouseButton::Left, tx, ty);
+            for c in "Build console".chars() {
+                app.on_char(c as u16, false);
+            }
+            if edge == "right" {
+                render_png(&app, 1100, 640, &format!("{}.tab-edit.png", out.trim_end_matches(".png")))?;
+            }
+            app.on_key_down(VK_RETURN_U16);
+            app.on_char(13, false);
+            r.check(
+                &format!("{edge} tab rename preserves group and other titles"),
+                app.tabs[1].id == id
+                    && app.tab_title(1) == "Build console"
+                    && app.tabs[1].group.as_deref() == Some("Work")
+                    && app.tab_title(0) != "Build console",
+            );
+            app.run_cmd(Cmd::RenameTabAt(1));
+            app.on_key_down(VK_BACK_U16);
+            app.on_char(8, false);
+            app.on_key_down(VK_RETURN_U16);
+            app.on_char(13, false);
+            r.check(&format!("{edge} clearing terminal name restores automatic title"), app.tabs[1].custom_title.is_none());
+            app.tabs[1].custom_title = old_title;
+            app.switch_tab(2);
+            mark(&mut app, 3);
+            app.open_groups();
+            r.check(
+                &format!("{edge} batch menu offers existing group"),
+                matches!(&app.overlay,Overlay::Sessions(p) if p.rows.iter().any(|row|row.label=="Move 2 tabs to Work")),
+            );
+            app.overlay = Overlay::None;
+            let from = app.tab_layout().tabs[2];
+            app.on_mouse_down(MouseButton::Left, from.x + 12., from.y + 12.);
+            let dest = app.tab_layout().tabs[0];
+            let (x, y) = (dest.x + dest.w / 2., dest.y + dest.h / 2.);
+            app.on_mouse_move(x, y);
+            render_png(&app, 1100, 640, &format!("{}.drop-{edge}.png", out.trim_end_matches(".png")))?;
+            app.on_mouse_up(MouseButton::Left, x, y);
+            r.check(&format!("{edge} centre drop joins group"), app.tabs[..4].iter().all(|t| t.group.as_deref() == Some("Work")));
+            mark(&mut app, 0);
+            mark(&mut app, 1);
+            mark(&mut app, 3);
+            mark(&mut app, 3);
+            r.check(&format!("{edge} toggle one selection"), app.marked.len() == 3);
+            mark(&mut app, 3);
+            drag_button(&mut app, 1);
+            r.check(
+                &format!("{edge} extract selection retires empty group"),
+                app.tabs.iter().all(|t| t.group.is_none())
+                    && app.tear_request.is_none()
+                    && app.tabs.len() == before.len()
+                    && before.iter().all(|&(id, pane)| app.tabs.iter().any(|t| t.id == id && t.focus == pane)),
+            );
+            app.place_tabs(before[1].0, false, 1);
+            let from = app.tab_layout().tabs[0];
+            app.on_mouse_down(MouseButton::Left, from.x + 12., from.y + 12.);
+            let to = app.tab_layout().tabs[1];
+            let (x, y) = (to.x + to.w / 2., to.y + to.h / 2.);
+            app.on_mouse_move(x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+            r.check(
+                &format!("{edge} drop creates group immediately"),
+                matches!(app.overlay, Overlay::None) && app.tabs[..2].iter().all(|t| t.group.as_deref() == Some("New Group")),
+            );
+            app.run_cmd(Cmd::Group(app.tabs[2].id, GroupAction::Create));
+            r.check(
+                &format!("{edge} distinct automatic group names"),
+                app.tabs[2].group.as_deref() == Some("New Group 2") && app.tabs[0].group.as_deref() == Some("New Group"),
+            );
+            app.assign_group(&before.iter().map(|t| t.0).collect::<Vec<_>>(), None);
+            app.open_groups();
+            r.check(
+                &format!("{edge} empty group disappears from directory"),
+                matches!(&app.overlay,Overlay::Sessions(p) if p.rows.iter().all(|row|!row.label.contains("Work") && !row.detail.contains("Work"))),
+            );
+            app.overlay = Overlay::None;
+            if app.vertical_tabs() {
+                let height = app.height;
+                app.height = app.caption_h() + 3. * app.tab_row_h();
+                app.switch_tab(0);
+                app.assign_group(&[before[3].0], Some("Far".into()));
+                mark(&mut app, 1);
+                let start = app.tab_layout().tabs[0];
+                let dest = app.tab_layout().tabs[1];
+                let (x, y) = (dest.x + dest.w / 2., dest.y + dest.h / 2.);
+                app.on_mouse_down(MouseButton::Left, start.x + 10., start.y + 12.);
+                app.on_mouse_move(x, y);
+                app.on_wheel(-240, x, y);
+                r.check(
+                    &format!("{edge} scroll drag reaches offscreen group without switching shells"),
+                    app.tabs[app.active].id == before[0].0 && app.drag_tab.is_some_and(|d| d.target == Some(GroupDrop::On(before[3].0))),
+                );
+                app.on_mouse_up(MouseButton::Left, x, y);
+                r.check(
+                    &format!("{edge} batch moves to destination in order"),
+                    app.tabs.iter().map(|t| t.id).eq([before[2].0, before[3].0, before[0].0, before[1].0])
+                        && app.tabs[1..].iter().all(|t| t.group.as_deref() == Some("Far"))
+                        && app.tear_request.is_none(),
+                );
+                app.run_cmd(Cmd::Group(before[3].0, GroupAction::Ungroup));
+                app.place_tabs(before[0].0, false, 0);
+                app.place_tabs(before[1].0, false, 1);
+                app.height = height;
+                app.relayout();
+            }
+        }
         // a split tab comes back with its split
         app.active = 0;
         app.run_action(Action::SplitPane { direction: SplitDirection::Down, profile: None });
@@ -478,6 +1053,8 @@ pub fn run(out: &str) -> Result<String, String> {
     // --- the Fluent flyouts: the new-tab dropdown and the tab context menu
     {
         app.run_action(Action::SplitPane { direction: SplitDirection::Right, profile: cmd_profile.clone() });
+        let saved_height = app.height;
+        app.height = app.height.max((app.settings.profiles.len() + 9) as f32 * 36.);
         app.open_profile_menu();
         let ok =
             matches!(&app.overlay, crate::app::Overlay::Menu { items, .. } if items.len() >= 5 && items.iter().any(|i| i.is_separator()));
@@ -502,6 +1079,15 @@ pub fn run(out: &str) -> Result<String, String> {
         let png = format!("{}.dropdown.png", out.trim_end_matches(".png"));
         render_png(&app, 1100, 640, &png)?;
         r.lines.push(format!("     wrote {png}"));
+        let old_height = saved_height;
+        app.height = 220.;
+        app.fit_profile_menu();
+        r.check(
+            "short window has searchable profiles",
+            matches!(&app.overlay,Overlay::List{items,..} if items.iter().any(|(_,cmd)|matches!(cmd,Cmd::DetectShells)))
+                && app.overlay_rect().is_some_and(|r| r.y + r.h <= app.height),
+        );
+        app.height = old_height;
         // keyboard: Down skips the separator and wraps
         let n_before = app.tabs.len();
         app.overlay = crate::app::Overlay::None;
@@ -523,6 +1109,104 @@ pub fn run(out: &str) -> Result<String, String> {
         unsafe {
             std::env::set_var("APPDATA", &dir);
         }
+        let click = |app: &mut App, rect: crate::render::Rect| {
+            let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+            app.on_mouse_move(x, y);
+            app.on_mouse_down(MouseButton::Left, x, y);
+            app.on_mouse_up(MouseButton::Left, x, y);
+        };
+        let button = app.layout_button();
+        let before = app.tabs[app.active].focus;
+        let old_animation = app.settings.animations;
+        app.settings.animations = false;
+        click(&mut app, button);
+        r.check("layout opens directly from the caption", matches!(app.overlay, Overlay::Layout { .. }));
+        render_png(&app, 1100, 640, &format!("{}.layout.png", out.trim_end_matches(".png")))?;
+        app.on_key_down(VK_ESCAPE.0);
+        r.check("Escape cancels layout", matches!(app.overlay, Overlay::None) && app.tab_edge() == "top");
+        app.settings.animations = old_animation;
+        for (i, edge) in [(1, "left"), (2, "right"), (3, "bottom"), (0, "top")] {
+            click(&mut app, button);
+            let tile = app.layout_items()[i];
+            click(&mut app, tile);
+            r.check(
+                &format!("caption moves tabs to {edge} and retains focus"),
+                app.tab_edge() == edge
+                    && app.tabs[app.active].focus == before
+                    && app.layout_button().x == button.x
+                    && matches!(app.overlay, Overlay::None),
+            );
+            r.check(&format!("{edge} layout saved"), Settings::load().0.tab_position == edge);
+            if app.vertical_tabs() {
+                let sign = if edge == "left" { 1. } else { -1. };
+                let old = app.rail_width();
+                let g = app.rail_grip().unwrap();
+                let (x, y) = (g.x + g.w / 2., g.y + g.h / 2.);
+                let target = if edge == "left" { 458. } else { 134. };
+                let end = x + (target - old) * sign;
+                app.on_mouse_move(x, y);
+                r.check(&format!("{edge} resize grip wins hit test"), app.hit_test(x, y) == Hit::RailGrip && app.cursor_kind == 3);
+                app.on_mouse_down(MouseButton::Left, x, y);
+                app.on_mouse_move(end, y);
+                r.check(
+                    &format!("{edge} resize previews without saving"),
+                    app.rail_width() == target
+                        && app.content_rect().w == app.width - target
+                        && Settings::load().0.sidebar_width == old as u32,
+                );
+                app.on_mouse_up(MouseButton::Left, end, y);
+                r.check(
+                    &format!("{edge} resize saved on release"),
+                    Settings::load().0.sidebar_width == target as u32 && app.tabs[app.active].focus == before,
+                );
+                let grip = app.rail_grip().unwrap();
+                app.on_mouse_down(MouseButton::Left, grip.x + 2., y);
+                app.on_mouse_move(end + sign * 5000., y);
+                r.check(&format!("{edge} wide rail leaves usable terminal"), app.content_rect().w >= 160.);
+                app.on_mouse_move(end - sign * 5000., y);
+                r.check(&format!("{edge} narrow rail retains controls"), app.rail_width() == 96.);
+                app.on_key_down(VK_ESCAPE.0);
+                app.on_mouse_up(MouseButton::Left, end, y);
+                r.check(&format!("{edge} Escape restores width"), app.rail_width() == target && app.rail_drag.is_none());
+            } else {
+                r.check(&format!("{edge} horizontal has no side grip"), app.rail_grip().is_none());
+            }
+        }
+        app.run_action(Action::TabPosition);
+        app.on_key_down(VK_RIGHT.0);
+        app.on_key_down(VK_RETURN.0);
+        app.on_char(13, false);
+        r.check("keyboard layout selection", app.tab_edge() == "left");
+        click(&mut app, button);
+        let toggle = app.layout_items()[4];
+        click(&mut app, toggle);
+        r.check("quick toggle stays open", !app.settings.always_show_tabs && matches!(app.overlay, Overlay::Layout { .. }));
+        click(&mut app, toggle);
+        let top = app.layout_items()[0];
+        click(&mut app, top);
+        click(&mut app, button);
+        let more = app.layout_items()[5];
+        click(&mut app, more);
+        r.check("quick link opens Appearance", app.active_is_settings() && app.settings_ui.page == Page::Appearance);
+        app.close_tab(app.active);
+        let w = app.width;
+        app.width = 360.;
+        let narrow = app.tab_layout();
+        r.check(
+            "compact layout control clears tab and window buttons",
+            narrow.dropdown.x + narrow.dropdown.w <= app.groups_button().x
+                && app.layout_button().x + app.layout_button().w <= narrow.min.x
+                && app.layout_panel().x >= 0.,
+        );
+        app.width = w;
+        let active = app.active;
+        app.switch_tab(0);
+        let tab = app.tab_layout().tabs[0];
+        app.on_wheel(-30, tab.x + 10., tab.y + 10.);
+        r.check("fractional wheel ticks do not skip tabs", app.active == 0);
+        app.on_wheel(-90, tab.x + 10., tab.y + 10.);
+        r.check("wheel ticks accumulate to one tab", app.active == 1);
+        app.switch_tab(active);
         let none = crate::input::Mods { shift: false, ctrl: false, alt: false };
         let tabs_before = app.tabs.len();
         app.open_settings_tab();
@@ -784,6 +1468,8 @@ pub fn run(out: &str) -> Result<String, String> {
             "the hidden bar is just a caption (drag area)",
             matches!(app.hit_test(tab0.x + tab0.w / 2.0, tab0.y + tab0.h / 2.0), crate::app::Hit::Caption),
         );
+        let b = app.layout_button();
+        r.check("layout control remains accessible with hidden tabs", app.hit_test(b.x + b.w / 2., b.y + b.h / 2.) == Hit::Layout);
         render_png(&app, 1100, 700, &format!("{base}.nobar.png"))?;
         app.settings.always_show_tabs = true;
         app.relayout();
@@ -892,6 +1578,179 @@ pub fn run(out: &str) -> Result<String, String> {
         app.panes[&id].term.lock().unwrap().advance(b"\x1b[2J\x1b[H");
     }
 
+    // The strip menu is independent of the + dropdown, and hovering is inert.
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let before = app.tabs.len();
+        app.fullscreen = false;
+        app.settings.tab_position = "left".into();
+        let hover = |a: &mut App, x: f32, y: f32| {
+            a.open_strip_menu(x, y);
+            let row = a.menu_layout().unwrap().rows[1];
+            a.on_mouse_move(row.x + 30., row.y + row.h / 2.);
+        };
+        app.width = 1100.;
+        app.height = 640.;
+        app.relayout();
+        hover(&mut app, 70., 600.);
+        r.check(
+            "profile hover opens only visible shells without launching",
+            app.tabs.len() == before
+                && matches!(&app.overlay,Overlay::Menu{profiles:Some(p),..}
+            if p.items.iter().map(|i|&i.label).eq(app.settings.profiles.iter().filter(|p|!p.hidden).map(|p|&p.name))),
+        );
+        let (child, _) = app.profile_layout().ok_or("profile hover did not open")?;
+        let parent = app.menu_layout().unwrap();
+        r.check("profile submenu touches right of parent", (child.panel.x - parent.panel.x - parent.panel.w).abs() < 1.);
+        let row = child.rows[0];
+        app.on_mouse_move(parent.panel.x + parent.panel.w - 6., parent.rows[2].y + 4.);
+        app.on_mouse_move(row.x + 8., row.y + 12.);
+        r.check(
+            "diagonal movement keeps profile submenu",
+            matches!(&app.overlay,Overlay::Menu{profiles:Some(p),..} if p.selected==Some(0) && p.leave.is_none()),
+        );
+        render_png(&app, 1100, 640, &format!("{}.profiles.png", out.trim_end_matches(".png")))?;
+        app.on_mouse_move(parent.rows[0].x + 20., parent.rows[0].y + 10.);
+        // No timer tick: another action must take over immediately.
+        r.check(
+            "hovering another action retires submenu",
+            app.profile_layout().is_none() && matches!(app.overlay, Overlay::Menu { sel: 0, .. }),
+        );
+        for (width, height, anchor) in [(1100., 640., 70.), (1100., 640., 1080.), (360., 220., 50.)] {
+            app.width = width;
+            app.height = height;
+            for i in [0, 2, 4, 5, 6, 8] {
+                hover(&mut app, anchor, height - 20.);
+                let row = app.menu_layout().unwrap().rows[i];
+                let (x, y) = (row.x + row.w / 2., row.y + row.h / 2.);
+                app.on_mouse_move(x, y);
+                r.check(
+                    &format!("immediate hover to row {i} at {width} x={anchor}"),
+                    matches!(app.overlay,Overlay::Menu{profiles:None,sel,..} if sel==i) && app.tabs.len() == before,
+                );
+            }
+        }
+        app.width = 1100.;
+        app.height = 640.;
+        app.open_strip_menu(70., 600.);
+        app.on_key_down(VK_DOWN.0);
+        app.on_key_down(VK_RIGHT.0);
+        r.check("right arrow enters profile list", matches!(&app.overlay,Overlay::Menu{profiles:Some(p),..} if p.selected==Some(0)));
+        app.on_key_down(VK_LEFT.0);
+        r.check("left arrow returns to parent", matches!(app.overlay, Overlay::Menu { profiles: None, sel: 1, .. }));
+        hover(&mut app, 1080., 50.);
+        let (child, _) = app.profile_layout().unwrap();
+        r.check("profile submenu opens left at right edge", child.panel.x + child.panel.w <= app.menu_layout().unwrap().panel.x + 0.5);
+        app.width = 360.;
+        app.height = 220.;
+        hover(&mut app, 50., 180.);
+        if let Overlay::Menu { profiles: Some(p), .. } = &mut app.overlay {
+            let sample = p.items[0].clone();
+            p.items.extend(std::iter::repeat_n(sample, 20));
+        }
+        let (child, _) = app.profile_layout().unwrap();
+        r.check(
+            "compact profile submenu fits",
+            child.panel.y >= 0. && child.panel.y + child.panel.h <= app.height && child.panel.x + child.panel.w <= app.width,
+        );
+        app.on_wheel(-120, child.rows[0].x + 16., child.rows[0].y + 14.);
+        r.check("wheel scrolls profiles without launching", app.profile_layout().unwrap().1 == 1 && app.tabs.len() == before);
+        app.on_key_down(VK_END.0);
+        let (child, first) = app.profile_layout().unwrap();
+        r.check("keyboard reaches last profile",matches!(&app.overlay,Overlay::Menu{profiles:Some(p),..} if first+child.rows.len()==p.items.len() && p.selected==Some(p.items.len()-1)));
+        app.on_key_down(VK_ESCAPE.0);
+        app.on_key_down(VK_ESCAPE.0);
+        r.check("Escape closes both levels without launching", matches!(app.overlay, Overlay::None) && app.tabs.len() == before);
+        app.width = 1100.;
+        app.height = 640.;
+        app.relayout();
+        // The earlier settings test intentionally hid Command Prompt.
+        // Use an isolated, visible profile without touching the user's list.
+        app.settings.profiles.insert(
+            0,
+            wt_config::Profile {
+                name: "Flyout test".into(),
+                guid: "flyout-test".into(),
+                commandline: "cmd.exe /d".into(),
+                ..Default::default()
+            },
+        );
+        hover(&mut app, 50., 300.);
+        let index = 0;
+        let row = app.profile_layout().unwrap().0.rows[index];
+        let (x, y) = (row.x + 20., row.y + 10.);
+        app.on_mouse_move(x, y);
+        app.on_mouse_down(MouseButton::Left, x, y);
+        app.on_mouse_up(MouseButton::Left, x, y);
+        r.check(
+            "one click launches one chosen profile",
+            app.tabs.len() == before + 1
+                && app.focus_pane().is_some_and(|p| p.eff.profile.name == "Flyout test")
+                && matches!(app.overlay, Overlay::None),
+        );
+        if app.tabs.len() > before {
+            app.close_tab(app.active);
+        }
+        app.settings.profiles.remove(0);
+    }
+
+    // Opt in because these profiles start real login shells and their startup scripts.
+    if let Ok(shells) = std::env::var("WT_SELFTEST_SHELLS") {
+        app.settings.tab_position = "left".into();
+        app.fullscreen = false;
+        app.width = 1100.;
+        app.height = 640.;
+        for (idx, name) in shells.split(';').enumerate() {
+            app.height = if idx < 2 { 640. } else { 260. };
+            app.relayout();
+            let button = app.tab_layout().dropdown;
+            app.on_mouse_down(MouseButton::Left, button.x + 10., button.y + 10.);
+            app.on_mouse_up(MouseButton::Left, button.x + 10., button.y + 10.);
+            let n = app.tabs.len();
+            match &app.overlay {
+                Overlay::Menu { items, .. } => {
+                    let index = items.iter().position(|it| it.label == name).ok_or_else(|| format!("missing profile {name}"))?;
+                    let row = app.menu_layout().unwrap().rows[index];
+                    app.on_mouse_move(row.x + 20., row.y + 12.);
+                    app.on_mouse_down(MouseButton::Left, row.x + 20., row.y + 12.);
+                    app.on_mouse_up(MouseButton::Left, row.x + 20., row.y + 12.);
+                }
+                Overlay::List { .. } => {
+                    for unit in name.encode_utf16() {
+                        app.on_char(unit, false);
+                    }
+                    app.on_key_down(VK_RETURN_U16);
+                    app.on_char(13, false);
+                    r.check(&format!("compact search selects {name}"), app.tabs.len() == n + 1);
+                }
+                _ => return Err("missing profile dropdown".into()),
+            }
+            if app.tabs.len() != n + 1 {
+                return Err(format!("failed to open {name}"));
+            }
+            let id = app.tabs[app.active].focus;
+            r.check(&format!("dropdown opens {name}"), app.panes[&id].eff.profile.name == name);
+            pump(&mut app, 1400);
+            for number in [41, 42] {
+                if !app.panes.contains_key(&id) {
+                    return Err(format!("{name} exited early"));
+                }
+                app.send_input(format!("printf 'wt-check-%d\\n' $(({number}+100))\r").as_bytes());
+                let ok = wait_for(&mut app, id, &format!("wt-check-{}", number + 100), 12000);
+                r.check(&format!("{name} interactive command {number}"), ok);
+                if !ok {
+                    break;
+                }
+            }
+            if app.panes.contains_key(&id) {
+                app.send_input(b"exit\r");
+                pump(&mut app, 500);
+                if app.panes.contains_key(&id) {
+                    app.close_tab(app.active);
+                }
+            }
+        }
+    }
     // --- closing everything
     drop(app);
     let n = r.checks;
@@ -966,6 +1825,58 @@ fn wait_text(needle: &str, ms: u64) -> bool {
 }
 
 /// Drives the *real* window procedure through SendMessage on a window that is never shown.
+/// A second hidden wt-rs process with real shells. Use the production
+/// drag path, substituting only the hidden window's z-order.
+pub fn drop_source(args: &[String]) -> Result<(), String> {
+    use crate::wnd;
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    if args.len() != 4 {
+        return Err("missing peer".into());
+    }
+    let target = args[1].parse::<isize>().map_err(|e| e.to_string())?;
+    let mut dest = POINT { x: args[2].parse().map_err(|_| "x")?, y: args[3].parse().map_err(|_| "y")? };
+    wnd::TEST_MODE.set(true);
+    wnd::TEST_PEER.set(Some(target));
+    let mut settings = Settings::default();
+    settings.finalize();
+    let cli = wnd::Cli {
+        profile: Some("Command Prompt".into()),
+        command: Some("cmd.exe /d /k set WT_DROP_STATE=preserved".into()),
+        ..Default::default()
+    };
+    let h = wnd::init(cli, false, (settings, vec![])).ok_or("child init")?;
+    let r = wnd::with_app_of(h, |a| {
+        a.split(SplitDirection::Right, Some("Command Prompt"), Some("cmd.exe /d /k set WT_DROP_STATE=second"));
+        a.tabs[0].custom_title = Some("Remote split".into());
+        a.tabs[0].group = Some("Remote".into());
+        a.relayout();
+        for p in a.panes.values() {
+            p.write(b"for /l %i in (1,1,80) do @echo row-%i\recho before-transfer\r");
+        }
+        a.tab_layout().tabs[0]
+    })
+    .unwrap();
+    spin(650);
+    unsafe {
+        let _ = ScreenToClient(h, &mut dest);
+        let at = |x: i32, y: i32| LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+        let peer = windows::Win32::Foundation::HWND(target as *mut _);
+        if crate::live::offer_drop(h, peer, at(-30000, -30000)).is_ok() || wnd::with_app_of(h, |a| a.panes.len()) != Some(2) {
+            return Err("invalid drop removed source panes".into());
+        }
+        let start = at(r.x as i32 + 12, r.y as i32 + 12);
+        SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(start));
+        SendMessageW(h, WM_MOUSEMOVE, Some(WPARAM(1)), Some(at(40, 240)));
+        SendMessageW(h, WM_LBUTTONUP, Some(WPARAM(0)), Some(at(dest.x, dest.y)));
+        if IsWindow(Some(h)).as_bool() {
+            return Err("source retained its window".into());
+        }
+    }
+    crate::live::finish_drops();
+    Ok(())
+}
+
 pub fn run_window() -> Result<String, String> {
     use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -1000,6 +1911,66 @@ pub fn run_window() -> Result<String, String> {
     send(WM_PAINT, 0, 0);
     let painted = crate::wnd::APP.with(|a| a.borrow().as_ref().is_some_and(|x| x.target.is_some()));
     r.check("HWND render target created and painted", painted);
+
+    // Dispatch the first wake without painting, then simulate a continuous
+    // producer. It must not get to refill the queue ahead of user input.
+    let notify = crate::wnd::APP.with(|a| a.borrow().as_ref().unwrap().focus_pane().unwrap().notify.clone());
+    let pop_wake = || unsafe {
+        let mut msg = MSG::default();
+        if PeekMessageW(&mut msg, Some(hwnd), WM_APP_WAKE, WM_APP_WAKE, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+            true
+        } else {
+            false
+        }
+    };
+    notify.wake();
+    let first = pop_wake();
+    for _ in 0..10000 {
+        notify.wake();
+    }
+    r.check("10k output notifications leave input ahead of the next frame", first && !pop_wake());
+    send(WM_PAINT, 0, 0);
+    notify.wake();
+    r.check("paint rearms output", pop_wake());
+    spin(120);
+    r.check("hidden window drains output without a paint", !notify.pending.load(std::sync::atomic::Ordering::Acquire));
+
+    crate::wnd::APP.with(|a| {
+        let mut g = a.borrow_mut();
+        let app = g.as_mut().unwrap();
+        let rects = std::mem::take(&mut app.rects);
+        let term = app.focus_pane().unwrap().term.clone();
+        term.lock().unwrap().advance(b"background");
+        notify.pending.store(true, std::sync::atomic::Ordering::Release);
+        r.check("background output skips full redraw", !app.visible_output() && !app.flush_output());
+        term.lock().unwrap().progress = (wt_term::ProgressState::Indeterminate, 0);
+        notify.pending.store(true, std::sync::atomic::Ordering::Release);
+        r.check("background progress changes repaint the tab", app.flush_output());
+        term.lock().unwrap().progress = (wt_term::ProgressState::None, 0);
+        app.rects = rects;
+        notify.pending.store(true, std::sync::atomic::Ordering::Release);
+        r.check("visible output requests a frame", app.visible_output() && app.flush_output());
+    });
+
+    crate::wnd::APP.with(|a| {
+        use crate::wnd::TEST_INVALIDATIONS;
+        let mut g = a.borrow_mut();
+        let app = g.as_mut().unwrap();
+        let rect = app.focus_pane().unwrap().rect;
+        let x = rect.x + rect.w * 0.5;
+        let y = rect.y + rect.h * 0.5;
+        app.on_mouse_move(x, y);
+        TEST_INVALIDATIONS.set(0);
+        for i in 0..1000 {
+            app.on_mouse_move(x + (i % 30) as f32, y);
+        }
+        r.check("1000 plain mouse moves leave the window clean", TEST_INVALIDATIONS.get() == 0);
+        app.focus_pane_mut().unwrap().hover = Some(wt_term::Match { row: 0, start: 0, end: 2 });
+        app.ctrl_down = false;
+        app.update_hover_url();
+        r.check("leaving a link invalidates the underline", TEST_INVALIDATIONS.get() == 1 && app.focus_pane().unwrap().hover.is_none());
+    });
 
     // A running kitty animation advances on the live window's clock while its timer runs.
     {
@@ -1069,6 +2040,71 @@ pub fn run_window() -> Result<String, String> {
     r.check("NCHITTEST: top edge resizes", ht(w / 2, 0) == HTTOP as i32);
     r.check("NCHITTEST: terminal area is client", ht(w / 2, 200) == HTCLIENT as i32);
 
+    {
+        let saved = crate::wnd::with_app_of(hwnd, |a| {
+            let saved = (a.settings.tab_position.clone(), a.settings.always_show_tabs);
+            a.settings.always_show_tabs = true;
+            a.settings.tab_position = "left".into();
+            a.relayout();
+            saved
+        })
+        .unwrap();
+        let (x, y) = crate::wnd::with_app_of(hwnd, |a| ((a.content_rect().x / 2.) as i32, a.height as i32 - 20)).unwrap();
+        r.check("empty sidebar still drags the window", ht(x, y) == HTCAPTION as i32);
+        for msg in [WM_NCRBUTTONDOWN, WM_NCRBUTTONUP] {
+            send(msg, HTCAPTION as usize, to_screen(x, y));
+        }
+        let opened = crate::wnd::with_app_of(
+            hwnd,
+            |a| matches!(&a.overlay,Overlay::Menu{items,..} if items.iter().any(|i|matches!(i.cmd,Some(Cmd::GroupsMenu)))),
+        )
+        .unwrap();
+        r.check("empty sidebar right-click opens wt-rs navigation menu", opened);
+        let closed = || crate::wnd::with_app_of(hwnd, |a| matches!(a.overlay, Overlay::None)).unwrap();
+        let blank_x = 12;
+        r.check("outside menu is still empty sidebar", ht(blank_x, y) == HTCAPTION as i32);
+        send(WM_NCLBUTTONDOWN, HTCAPTION as usize, to_screen(blank_x, y));
+        send(WM_NCLBUTTONUP, HTCAPTION as usize, to_screen(blank_x, y));
+        r.check("one left click in blank sidebar dismisses navigation menu", closed());
+        crate::wnd::with_app_of(hwnd, |a| a.open_tab_menu(0, a.tab_layout().tabs[0]));
+        send(WM_NCLBUTTONDOWN, HTCAPTION as usize, to_screen(blank_x, y));
+        send(WM_NCLBUTTONUP, HTCAPTION as usize, to_screen(blank_x, y));
+        r.check("blank sidebar dismisses tab context menu", closed());
+        crate::wnd::with_app_of(hwnd, |a| a.open_strip_menu(x as f32, y as f32));
+        send(WM_LBUTTONDOWN, 1, mk(w - 24, y));
+        r.check(
+            "outside left press closes menu without forwarding to shell",
+            closed()
+                && crate::wnd::with_app_of(hwnd, |a| a.layout_click == Some(MouseButton::Left) && a.mouse_buttons_down == 0) == Some(true),
+        );
+        send(WM_LBUTTONUP, 0, mk(w - 24, y));
+        r.check("outside release clears click guard", crate::wnd::with_app_of(hwnd, |a| a.layout_click.is_none()) == Some(true));
+        crate::wnd::with_app_of(hwnd, |a| a.open_strip_menu(x as f32, y as f32));
+        send(WM_KILLFOCUS, 0, 0);
+        r.check("losing focus closes navigation menu", closed());
+        // Exercise actual hit testing and capture without committing to user settings.
+        let edge = crate::wnd::with_app_of(hwnd, |a| a.content_rect().x as i32).unwrap();
+        r.check("sidebar boundary receives client mouse events", ht(edge, y) == HTCLIENT as i32);
+        send(WM_LBUTTONDOWN, 1, mk(edge, y));
+        send(WM_MOUSEMOVE, 1, mk(edge + 40, y));
+        r.check(
+            "captured pointer changes sidebar and leaves tab drag idle",
+            crate::wnd::with_app_of(hwnd, |a| a.rail_drag.is_some() && a.drag_tab.is_none() && a.content_rect().x as i32 == edge + 40)
+                .unwrap(),
+        );
+        send(WM_KEYDOWN, windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize, 0);
+        send(WM_LBUTTONUP, 0, mk(edge + 40, y));
+        r.check(
+            "cancelled sidebar resize restores original grid",
+            crate::wnd::with_app_of(hwnd, |a| a.rail_drag.is_none() && a.content_rect().x as i32 == edge && a.layout_click.is_none())
+                .unwrap(),
+        );
+        crate::wnd::with_app_of(hwnd, |a| {
+            a.overlay = Overlay::None;
+            (a.settings.tab_position, a.settings.always_show_tabs) = saved;
+            a.relayout();
+        });
+    }
     // Resize churn must not duplicate or lose scrollback (ConPTY repaints on resize).
     unsafe {
         for (w, h) in [(700, 500), (1000, 650), (620, 480), (1100, 700)] {
@@ -1499,6 +2535,294 @@ pub fn run_window() -> Result<String, String> {
         }
         spin(400);
         r.check("the extra windows close; the first is still there", windows() == vec![hwnd]);
+
+        let (position, active, n) = with_app_of(hwnd, |a| {
+            let saved = (a.settings.tab_position.clone(), a.active, a.tabs.len());
+            for _ in 0..2 {
+                a.new_tab(Some("Command Prompt"), None, Some("cmd.exe /d"));
+                a.tabs.last_mut().unwrap().group = Some("Sidebar test".into());
+            }
+            saved
+        })
+        .unwrap();
+        for side in ["left", "right"] {
+            let (header, member) = with_app_of(hwnd, |a| {
+                a.settings.tab_position = side.into();
+                a.switch_tab(0);
+                a.relayout();
+                let layout = a.tab_layout();
+                (layout.headers.last().unwrap().1, layout.tabs[n + 1])
+            })
+            .unwrap();
+            for rect in [header, member] {
+                let pos = mk((rect.x + rect.w * 0.4) as i32, (rect.y + rect.h * 0.5) as i32);
+                send(WM_MOUSEMOVE, 0, pos);
+                send(WM_LBUTTONDOWN, 1, pos);
+                send(WM_LBUTTONUP, 0, pos);
+            }
+            spin(600);
+            r.check(
+                &format!("{side} sidebar switches to grouped shell after header click"),
+                with_app_of(hwnd, |a| a.active == n + 1 && a.pending_fold.is_none() && a.tab_layout().tabs[n..].iter().all(|r| r.w > 0.))
+                    == Some(true),
+            );
+        }
+        with_app_of(hwnd, |a| {
+            a.settings.tab_position = position;
+            a.close_tab(n + 1);
+            a.close_tab(n);
+            a.switch_tab(active);
+            a.relayout();
+        });
+        // Optional integration with the repository's Windows console input probe.
+        if std::env::var_os("WT_RS_TEST_MOUSE_PROBE").is_some() {
+            let probe = std::path::absolute("crates/wt-conpty/tests/mouseprobe.py").map_err(|e| e.to_string())?;
+            let (index, id) = with_app_of(hwnd, |a| {
+                let i = a.tabs.len();
+                a.new_tab(Some("Command Prompt"), None, Some(&format!(r#"cmd.exe /d /q /k python "{}" off"#, probe.display())));
+                (i, a.tabs[i].focus)
+            })
+            .unwrap();
+            for _ in 0..60 {
+                spin(100);
+                if with_app_of(hwnd, |a| screen_text(a, id).contains("ready mode=")) == Some(true) {
+                    break;
+                }
+            }
+            let coord = with_app_of(hwnd, |a| {
+                let p = &a.panes[&id];
+                p.term.lock().unwrap().advance(b"\x1b[?1049h\x1b[?1007l\x1b[?1000l");
+                ((p.rect.x + p.rect.w / 2.) as i32, (p.rect.y + p.rect.h / 2.) as i32)
+            })
+            .unwrap();
+            for explicit in [false, true] {
+                let (start, end) = with_app_of(hwnd, |a| {
+                    a.settings.copy_on_select = true;
+                    let p = &a.panes[&id];
+                    let mut t = p.term.lock().unwrap();
+                    if explicit {
+                        t.advance(b"\x1b[?1000h\x1b[?1006h");
+                    }
+                    t.advance(b"\x1b[Hselect me\x1b[2;1H");
+                    let (cw, ch) = a.cell_size();
+                    let pad = a.pane_pad(p);
+                    let y = (p.rect.y + pad + ch * 0.5) as i32;
+                    let cell = |n: f32| mk((p.rect.x + pad + cw * (n + 0.5)) as i32, y);
+                    (cell(0.), cell(8.))
+                })
+                .unwrap();
+                crate::clipboard::set_text(hwnd, "before");
+                let (from, to) = if explicit { (end, start) } else { (start, end) };
+                send(WM_LBUTTONDOWN, 1, from);
+                if !explicit {
+                    send(WM_MOUSEMOVE, 1, to);
+                }
+                send(WM_LBUTTONUP, 0, to);
+                r.check(
+                    &format!("click mode {explicit} drag copies exact text on release"),
+                    crate::clipboard::get_text(hwnd).as_deref() == Some("select me"),
+                );
+                let marker = if explicit { "u" } else { "j" };
+                crate::clipboard::set_text(hwnd, marker);
+                send(WM_RBUTTONDOWN, 2, to);
+                send(WM_RBUTTONUP, 0, to);
+                let expected = format!("ch='{marker}'");
+                for _ in 0..20 {
+                    spin(50);
+                    if with_app_of(hwnd, |a| screen_text(a, id).contains(&expected)) == Some(true) {
+                        break;
+                    }
+                }
+                r.check(
+                    &format!("click mode {explicit} first right-click after auto-copy pastes current clipboard once"),
+                    with_app_of(hwnd, |a| a.panes[&id].selection.is_none() && screen_text(a, id).matches(&expected).count() == 1)
+                        == Some(true),
+                );
+                with_app_of(hwnd, |a| {
+                    a.settings.copy_on_select = false;
+                    a.panes.get_mut(&id).unwrap().last_click = None;
+                });
+                send(WM_LBUTTONDOWN, 1, from);
+                send(WM_MOUSEMOVE, 1, to);
+                send(WM_LBUTTONUP, 0, to);
+                crate::clipboard::set_text(hwnd, "before");
+                send(WM_RBUTTONDOWN, 2, to);
+                send(WM_RBUTTONUP, 0, to);
+                r.check(
+                    &format!("click mode {explicit} right-click copies selection locally"),
+                    crate::clipboard::get_text(hwnd).as_deref() == Some("select me")
+                        && with_app_of(hwnd, |a| a.panes[&id].selection.is_none()) == Some(true),
+                );
+            }
+            for (mode, marker) in [("explicit", "x"), ("fallback", "z"), ("middle", "k")] {
+                if mode == "fallback" {
+                    with_app_of(hwnd, |a| a.panes[&id].term.lock().unwrap().advance(b"\x1b[?1000l\x1b[?1006l"));
+                }
+                crate::clipboard::set_text(hwnd, marker);
+                let (down, up, flag) =
+                    if mode == "middle" { (WM_MBUTTONDOWN, WM_MBUTTONUP, 16) } else { (WM_RBUTTONDOWN, WM_RBUTTONUP, 2) };
+                send(down, flag, mk(coord.0, coord.1));
+                send(up, 0, mk(coord.0, coord.1));
+                let expected = format!("ch='{marker}'");
+                let mut delivered = false;
+                for _ in 0..20 {
+                    spin(50);
+                    if with_app_of(hwnd, |a| screen_text(a, id).contains(&expected)) == Some(true) {
+                        delivered = true;
+                        break;
+                    }
+                }
+                let output = with_app_of(hwnd, |a| screen_text(a, id)).unwrap();
+                r.check(
+                    &format!("{mode} pane paste delivers text once without forwarding mouse input"),
+                    delivered && output.matches(&expected).count() == 1 && !output.contains("MOUSE x="),
+                );
+            }
+            // Earlier fixtures reposition the cursor, so compare the reader's
+            // entire screen immediately before and after cancelling.
+            let before_cancel = with_app_of(hwnd, |a| screen_text(a, id)).unwrap();
+            crate::clipboard::set_text(hwnd, "first\r\nsecond");
+            with_app_of(hwnd, |a| {
+                a.settings.warn_about_multi_line_paste = true;
+                a.panes[&id].term.lock().unwrap().advance(b"\x1b[?2004l");
+            });
+            send(WM_RBUTTONDOWN, 2, mk(coord.0, coord.1));
+            send(WM_RBUTTONUP, 0, mk(coord.0, coord.1));
+            r.check(
+                "right-click paste preserves multiline confirmation",
+                with_app_of(hwnd, |a| matches!(a.overlay, Overlay::Confirm { yes: Cmd::PasteConfirmed(_), .. })) == Some(true),
+            );
+            send(WM_KEYDOWN, VK_ESCAPE_U16 as usize, 0);
+            send(WM_KEYUP, VK_ESCAPE_U16 as usize, 0);
+            spin(100);
+            r.check(
+                "cancelled paste sends no text",
+                with_app_of(hwnd, |a| matches!(a.overlay, Overlay::None) && screen_text(a, id) == before_cancel) == Some(true),
+            );
+            send(WM_LBUTTONDOWN, 1, mk(coord.0, coord.1));
+            send(WM_LBUTTONUP, 0, mk(coord.0, coord.1));
+            send(WM_MOUSEWHEEL, 120 << 16, to_screen(coord.0, coord.1));
+            let mut output = String::new();
+            for _ in 0..30 {
+                spin(100);
+                output = with_app_of(hwnd, |a| screen_text(a, id)).unwrap();
+                if output.matches("MOUSE x=").count() >= 5 {
+                    break;
+                }
+            }
+            r.check(
+                "console reader gets a press and release from an alternate screen without mouse tracking",
+                output.contains("btn=0x1 ctrl=0x0 flags=0x0") && output.contains("btn=0x0 ctrl=0x0 flags=0x0"),
+            );
+            r.check("selection and copy leak no mouse records into the application", output.matches("MOUSE x=").count() == 5);
+            r.check("console reader gets three wheel records in a single notch", output.matches("flags=0x4").count() == 3);
+            with_app_of(hwnd, |a| a.close_tab(index));
+        }
+        // Exercise the same paint/timer scheduling as the interactive loop.
+        // No general message pump runs here to rescue a starved timer.
+        with_app_of(hwnd, |a| {
+            a.settings.show_fps = true;
+            a.arm_animation();
+            a.pending_fold = Some((u32::MAX, Instant::now()));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..12 {
+            send(WM_PAINT, 0, 0);
+            crate::wnd::after_paint();
+            if with_app_of(hwnd, |a| a.pending_fold.is_none()) == Some(true) {
+                break;
+            }
+        }
+        r.check("continuous FPS painting services delayed group actions", with_app_of(hwnd, |a| a.pending_fold.is_none()) == Some(true));
+        let (point, old) = with_app_of(hwnd, |a| {
+            let first = a.tab_layout().tabs[0];
+            (screen(hwnd, first.x + 3., first.y + 12.), a.panes.keys().copied().collect::<Vec<_>>())
+        })
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--selftest-drop")
+            .arg((hwnd.0 as isize).to_string())
+            .arg(point.x.to_string())
+            .arg(point.y.to_string())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // Deliberately withhold every WM_TIMER until the incoming tab is
+        // visible. Continuous FPS painting used to strand the transfer here.
+        let mut received = false;
+        let mut ready_message = false;
+        for _ in 0..500 {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, WM_APP, 0xbfff, PM_REMOVE).as_bool() {
+                    ready_message |= msg.message == crate::wnd::DROP_READY;
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            received = with_app_of(hwnd, |a| a.tabs[0].custom_title.as_deref() == Some("Remote split")).unwrap_or(false);
+            if received || child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+        }
+        with_app_of(hwnd, |a| a.settings.show_fps = false);
+        r.check("drop completes via posted message without animation or settings timers", ready_message && received);
+        r.check("drop from independent process preserves tab name and position", received);
+        if received {
+            let ids = with_app_of(hwnd, |a| {
+                let ids = a.tab_panes(0);
+                r.check(
+                    "imported split has unique pane IDs and keeps its group",
+                    a.tabs[0].group.as_deref() == Some("Remote")
+                        && ids.len() == 2
+                        && ids.contains(&a.tabs[0].focus)
+                        && old.iter().all(|id| a.panes.contains_key(id) && !ids.contains(id)),
+                );
+                for id in &ids {
+                    a.panes[id].write(b"echo after-%WT_DROP_STATE%\r");
+                }
+                ids
+            })
+            .unwrap();
+            let mut intact = false;
+            for _ in 0..40 {
+                spin(100);
+                intact = with_app_of(hwnd, |a| {
+                    ids.len() == 2
+                        && ids.iter().zip(["preserved", "second"]).all(|(id, val)| {
+                            let text = screen_text(a, *id);
+                            text.contains("before-transfer") && text.contains(&format!("after-{val}"))
+                        })
+                })
+                .unwrap_or(false);
+                if intact {
+                    break;
+                }
+            }
+            r.check("independent drop retains both screens and live shell variables", intact);
+            with_app_of(hwnd, |a| {
+                for id in &ids {
+                    let rect = a.panes[id].rect;
+                    let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+                    a.on_wheel(120, x, y);
+                    let scrolled = a.panes[id].term.lock().unwrap().display_offset > 0;
+                    a.on_wheel(-120, x, y);
+                    r.check(
+                        "imported pane retains scrollback and accepts the wheel",
+                        scrolled && a.panes[id].term.lock().unwrap().display_offset == 0,
+                    );
+                }
+            });
+            with_app_of(hwnd, |a| a.close_tab(0));
+        }
+        for _ in 0..30 {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            spin(100);
+        }
+        r.check("source broker exits when transferred panes close", child.try_wait().ok().flatten().is_some_and(|s| s.success()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     send(WM_CLOSE, 0, 1);

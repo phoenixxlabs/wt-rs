@@ -7,7 +7,7 @@ const MAX_OSC: usize = 1 << 20;
 const MAX_DCS: usize = 32 << 20;
 
 /// CSI parameters. Each *group* is separated by `;`, values inside a group by `:`.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Params {
     values: Vec<u32>,
     starts: Vec<usize>, // start index of each group in `values`
@@ -64,7 +64,7 @@ pub trait Perform {
     fn apc(&mut self, _data: &[u8]) {}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum State {
     Ground,
     Escape,
@@ -83,7 +83,7 @@ enum State {
     Apc,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum StringKind {
     None,
     Osc,
@@ -91,6 +91,7 @@ enum StringKind {
     Apc,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Parser {
     state: State,
     string_kind: StringKind,

@@ -4,6 +4,10 @@
 pub trait ConsoleHost: Send + Sync {
     /// UTF-8 text / VT sequences to feed to the terminal emulator.
     fn output(&self, bytes: &[u8]);
+    /// Replies produced by the preceding request, consumed by the server under its input lock.
+    fn take_replies(&self) -> Vec<u8> {
+        Vec::new()
+    }
     /// Window size in cells (columns, rows). The console buffer equals the window.
     fn size(&self) -> (u16, u16);
     /// Cursor position in the visible window, zero based (the raw position: after writing to

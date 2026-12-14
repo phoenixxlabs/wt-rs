@@ -7,7 +7,7 @@ use crate::cell::*;
 use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
 /// Metadata for a contiguous range of cells, including the exact grapheme and link ids.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Run {
     end: usize,
     comb: u32,
@@ -15,7 +15,7 @@ struct Run {
     style: Style,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Extras {
     Styled { runs: Box<[Run]>, widths: Box<[u8]> },
     // True-colour output often varies only the foreground on every cell.
@@ -23,6 +23,7 @@ enum Extras {
 }
 
 /// A complete, immutable reference line, never a chain of deltas.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Template {
     text: Box<str>,
     extras: Option<Arc<Extras>>,
@@ -31,7 +32,7 @@ struct Template {
 /// Live cells stay directly addressable. A history line stores one scalar per
 /// cell (including spacers), omits only default blanks at the right edge and
 /// uses runs for styling. Dense lines can keep their original representation.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Line {
     Blank(Arc<Row>),
     // Keep the live buffer off the deque so history slots stay compact.
@@ -212,7 +213,7 @@ impl Line {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Grid {
     lines: VecDeque<Line>,
     pub rows: usize,
@@ -323,7 +324,9 @@ impl Grid {
         if n == 0 {
             return 0;
         }
-        if top == 0 && bottom == self.rows - 1 && keep_history && self.max_scrollback > 0 {
+        // A TUI can reserve a footer and scroll only the transcript above it.
+        // Rows leaving the top still belong in primary scrollback.
+        if top == 0 && keep_history && self.max_scrollback > 0 {
             for _ in 0..n {
                 let top = self.screen_top();
                 let next = if let Some(mut row) = self.pack_at(top) {
@@ -339,6 +342,11 @@ impl Grid {
                     self.base += 1;
                 }
                 push_bounded(&mut self.lines, Line::Full(next), limit);
+                // Insert the blank at the bottom margin, leaving the footer fixed.
+                if bottom + 1 < self.rows {
+                    let blank = self.lines.pop_back().unwrap();
+                    self.lines.insert(self.lines.len() - (self.rows - bottom - 1), blank);
+                }
             }
             let _ = self.trim_scrollback();
             return n;
@@ -423,10 +431,7 @@ impl Grid {
         }
         self.pad_screen(rows, cols);
         // If the screen shrinks, drop from the bottom to keep the top of an alt-screen app.
-        while self.lines.len() > rows + self.max_scrollback {
-            self.lines.pop_front();
-            self.base += 1;
-        }
+        self.lines.truncate(rows.saturating_add(self.max_scrollback));
         self.rows = rows;
         self.cols = cols;
     }

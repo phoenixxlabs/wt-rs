@@ -117,6 +117,9 @@ pub struct Settings {
     pub theme: String, // "dark" | "light" | "system"
     pub always_show_tabs: bool,
     pub show_tabs_in_titlebar: bool,
+    pub tab_position: String,
+    /// Preferred side tab width in device-independent pixels.
+    pub sidebar_width: u32,
     pub tab_width_mode: String,
     pub confirm_close_all_tabs: bool,
     pub warn_about_multi_line_paste: bool,
@@ -133,6 +136,7 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     pub launch_mode: String, // "default" | "maximized" | "fullscreen" | "focus"
     pub restore_layout: bool,
+    pub session_recovery: bool,
     pub remove_trailing_whitespace_on_paste: bool,
     pub smart_url_open: bool,
     pub font: FontSettings,
@@ -146,7 +150,7 @@ pub struct Settings {
     pub render_gpu: bool,
     /// Show a live frame-rate readout (and repaint continuously so it measures what the display can do).
     pub show_fps: bool,
-    /// Hand idle memory (ours and our shells') back to the OS after a few quiet seconds.
+    /// Pause idle blinking and release graphics resources for dormant windows.
     pub trim_idle_memory: bool,
     /// Motion in the window's own parts: the notification's fade, the moving progress bar.
     pub animations: bool,
@@ -185,6 +189,8 @@ impl Default for Settings {
             theme: "dark".into(),
             always_show_tabs: true,
             show_tabs_in_titlebar: true,
+            tab_position: "top".into(),
+            sidebar_width: 212,
             tab_width_mode: "equal".into(),
             confirm_close_all_tabs: true,
             warn_about_multi_line_paste: true,
@@ -199,6 +205,7 @@ impl Default for Settings {
             minimize_to_tray: false,
             launch_mode: "default".into(),
             restore_layout: false,
+            session_recovery: true,
             remove_trailing_whitespace_on_paste: true,
             smart_url_open: true,
             font: FontSettings::default(),
@@ -228,7 +235,7 @@ impl Default for Settings {
 }
 
 /// The fully-resolved view of a profile + global defaults.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EffectiveProfile {
     pub profile: Profile,
     pub font: FontSettings,
@@ -524,6 +531,7 @@ impl Settings {
 
     /// Fill in detected profiles, built-in schemes and default key bindings.
     pub fn finalize(&mut self) {
+        self.sidebar_width = self.sidebar_width.clamp(96, 16384);
         // Profiles: user-defined first, then any detected ones not already present.
         self.merge_profiles(profiles::detect());
         self.finish_settings();
@@ -534,10 +542,15 @@ impl Settings {
         if !detected.iter().any(|d| d.commandline == profiles::AZURE_EXE) {
             self.profiles.retain(|p| p.commandline != profiles::AZURE_EXE);
         }
+        self.add_detected_profiles(detected);
+    }
+
+    /// A live scan only appends profiles. Never change existing profile indices or user overrides.
+    pub fn add_detected_profiles(&mut self, detected: Vec<Profile>) {
         for d in detected {
             let exists = self.profiles.iter().any(|p| {
                 (!p.guid.is_empty() && p.guid.eq_ignore_ascii_case(&d.guid))
-                    || p.name == d.name
+                    || p.name.eq_ignore_ascii_case(&d.name)
                     || (d.commandline == profiles::AZURE_EXE && p.commandline == profiles::AZURE_EXE)
             });
             if !exists {
@@ -733,6 +746,25 @@ mod tests {
         s.merge_profiles(vec![]);
         s.finish_settings();
         assert_eq!(s.default_profile().commandline, "cmd.exe");
+    }
+
+    #[test]
+    fn scanning_preserves_hidden_and_custom_profiles() {
+        let mut s = Settings::default();
+        let hidden = Profile { name: "Private".into(), guid: "id".into(), hidden: true, ..Default::default() };
+        let custom = Profile { name: "Git Bash".into(), commandline: "custom".into(), ..Default::default() };
+        s.profiles = vec![hidden, custom];
+        let detected = vec![
+            Profile { guid: "ID".into(), name: "Renamed".into(), ..Default::default() },
+            Profile { name: "git bash".into(), ..Default::default() },
+            Profile { name: "Extra".into(), guid: "new".into(), ..Default::default() },
+        ];
+        s.add_detected_profiles(detected.clone());
+        s.add_detected_profiles(detected);
+        assert_eq!(s.profiles.len(), 3);
+        assert!(s.profiles[0].hidden);
+        assert_eq!(s.profiles[1].commandline, "custom");
+        assert_eq!(s.profiles[2].name, "Extra");
     }
 
     #[test]

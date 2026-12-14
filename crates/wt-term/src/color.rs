@@ -2,7 +2,7 @@
 
 use crate::cell::Color;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
@@ -44,7 +44,7 @@ impl Rgb {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Theme {
     pub fg: Rgb,
     pub bg: Rgb,
@@ -100,7 +100,7 @@ pub fn xterm_256(i: u8) -> Rgb {
 }
 
 /// A live palette: the theme plus any runtime OSC 4/10/11/12 overrides.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Palette {
     pub theme: Theme,
     pub overrides: Vec<Option<Rgb>>, // 256 entries

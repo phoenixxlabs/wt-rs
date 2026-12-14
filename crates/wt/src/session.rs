@@ -17,6 +17,8 @@ pub struct SessionTab {
     pub profile: String,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub color: Option<String>,
     /// The split layout; absent for a single pane (and in sessions saved by older versions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +66,7 @@ mod tests {
                     profile: "{guid-a}".into(),
                     cwd: Some(r"C:\Work".into()),
                     title: Some("build".into()),
+                    group: Some("PhoenixxLabs".into()),
                     color: Some("#12A594".into()),
                     layout: Some(SessionNode::Split {
                         axis: "h".into(),

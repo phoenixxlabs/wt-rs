@@ -178,6 +178,7 @@ pub struct Renderer {
     img_cache: std::cell::RefCell<std::collections::HashMap<(usize, u64), CachedPicture>>,
     /// Text layouts for non-ASCII graphemes (CJK, emoji, accents), by (text, style, width). Building a
     /// layout runs font fallback and colour-glyph lookup, far too slow to redo for every cell of every frame.
+    ui_layouts: std::cell::RefCell<std::collections::HashMap<UiLayoutKey, IDWriteTextLayout>>,
     layout_cache: std::cell::RefCell<std::collections::HashMap<LayoutKey, IDWriteTextLayout>>,
     /// Colour emoji pre-rendered to bitmaps, by (render target, text, style, width, colour). Direct2D
     /// re-rasterises colour glyphs on every draw, which made a screen of emoji take over a second.
@@ -245,6 +246,7 @@ struct CachedPicture {
 }
 
 /// (UTF-16 text, style bits, width bits)
+type UiLayoutKey = (String, usize, i32, u32, u32);
 type LayoutKey = (Vec<u16>, u8, u32);
 /// (render target, UTF-16 text, style bits, width bits, foreground RGB)
 type EmojiKey = (usize, Vec<u16>, u8, u32, u32);
@@ -274,7 +276,7 @@ fn text_format(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
     pub ligatures: bool,
     pub face: String,
@@ -344,6 +346,7 @@ impl Renderer {
                 no_ligatures,
                 bg_cache: Default::default(),
                 img_cache: Default::default(),
+                ui_layouts: Default::default(),
                 layout_cache: Default::default(),
                 emoji_cache: Default::default(),
                 fast,
@@ -408,6 +411,7 @@ impl Renderer {
     }
 
     pub fn set_font(&mut self, font: &FontSpec) -> windows::core::Result<()> {
+        self.ui_layouts.borrow_mut().clear();
         self.layout_cache.borrow_mut().clear();
         self.emoji_cache.borrow_mut().clear();
         self.no_ligatures = Self::typography(&self.dw, font.ligatures);
@@ -541,6 +545,7 @@ impl Renderer {
     }
 
     pub fn set_dpi(&mut self, dpi: f32, font: &FontSpec) -> windows::core::Result<()> {
+        self.ui_layouts.borrow_mut().clear();
         self.dpi = dpi;
         let scale = dpi / 96.0;
         unsafe {
@@ -566,25 +571,92 @@ impl Renderer {
     }
 
     /// Draw UI text inside `r`, vertically centred. Returns nothing; clip is the caller's job.
+    // Tab captions, their fitted prefixes and the button glyphs recur
+    // on every frame. Layouts belong to the font and DPI, not the target.
+    fn ui_layout(&self, s: &str, fmt: &IDWriteTextFormat, width: f32, height: f32) -> Option<IDWriteTextLayout> {
+        let make = || unsafe { self.dw.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(), fmt, width, height).ok() };
+        if s.len() > 256 {
+            return make();
+        }
+        let key = (s.to_owned(), fmt.as_raw() as usize, unsafe { fmt.GetTextAlignment().0 }, width.to_bits(), height.to_bits());
+        if let Some(layout) = self.ui_layouts.borrow().get(&key) {
+            return Some(layout.clone());
+        }
+        let layout = make()?;
+        let mut cache = self.ui_layouts.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, layout.clone());
+        Some(layout)
+    }
+
     pub fn text(&self, t: &Target, s: &str, fmt: &IDWriteTextFormat, r: Rect, c: D2D1_COLOR_F) {
-        let w: Vec<u16> = s.encode_utf16().collect();
+        let Some(layout) = self.ui_layout(s, fmt, r.w, r.h) else { return };
         unsafe {
             t.brush.SetColor(&c);
-            t.rt.DrawText(
-                &w,
-                fmt,
-                &r.d2d(),
+            t.rt.DrawTextLayout(
+                Vector2 { x: r.x, y: r.y },
+                &layout,
                 &t.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
 
-    pub fn text_width(&self, s: &str, fmt: &IDWriteTextFormat) -> f32 {
-        let w: Vec<u16> = s.encode_utf16().collect();
+    /// Use a separate layout so wrapping never changes the tab strip's text format.
+    pub fn tab_hint(&self, t: &Target, title: &str, tab: Rect, app: &crate::app::App, ch: &crate::ui::Chrome) {
+        let s = app.scale();
+        let below = tab.y + tab.h + 4.0 * s;
+        let top = 4. * s;
+        let available = app.width - 36.0 * s;
+        if available < 1.0 || app.height - top < 20.0 * s {
+            return;
+        }
+        let units: Vec<u16> = title.encode_utf16().collect();
         unsafe {
-            if let Ok(l) = self.dw.CreateTextLayout(&w, fmt, 10000.0, 1000.0) {
+            let Ok(layout) = self.dw.CreateTextLayout(&units, &self.ui, available.min(520.0 * s), app.height - top) else { return };
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return;
+            }
+            if m.height + 18.0 * s > app.height - top {
+                let _ = layout.SetMaxWidth(available);
+                if layout.GetMetrics(&mut m).is_err() {
+                    return;
+                }
+            }
+            let width = m.widthIncludingTrailingWhitespace.ceil().min(available) + 20.0 * s;
+            let x = match app.tab_edge() {
+                "left" => tab.x + tab.w + 12. * s,
+                "right" => tab.x - width - 12. * s,
+                _ => tab.x,
+            }
+            .min(app.width - width - 8. * s)
+            .max(8. * s);
+            let top = if app.vertical_tabs() {
+                tab.y.min((app.height - m.height - 18. * s).max(top))
+            } else if below + m.height + 18. * s <= app.height {
+                below
+            } else {
+                (tab.y - m.height - 18. * s).max(top).min((app.height - m.height - 18. * s).max(top))
+            };
+            let r = Rect::new(x, top, width, (m.height.ceil() + 14.0 * s).min(app.height - top - 4.0 * s));
+            t.rounded(Rect::new(x, top + 3.0 * s, width, r.h), 6.0 * s, color_a(Rgb(0, 0, 0), 0.25));
+            t.rounded(r, 6.0 * s, color(ch.overlay_bg));
+            t.stroke_rounded(r, 6.0 * s, color(ch.border), 1.0);
+            t.brush.SetColor(&color(ch.fg));
+            t.push_clip(r);
+            t.rt.DrawTextLayout(Vector2 { x: x + 10.0 * s, y: top + 7.0 * s }, &layout, &t.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            t.pop_clip();
+        }
+    }
+
+    pub fn text_width(&self, s: &str, fmt: &IDWriteTextFormat) -> f32 {
+        unsafe {
+            if let Some(l) = self.ui_layout(s, fmt, 10000.0, 1000.0) {
                 let mut m = DWRITE_TEXT_METRICS::default();
                 if l.GetMetrics(&mut m).is_ok() {
                     return m.widthIncludingTrailingWhitespace;
@@ -1514,6 +1586,25 @@ fn highlight_at(matches: &mut &[Match], row: u64, x: usize) -> bool {
         *matches = &matches[1..];
     }
     matches.first().is_some_and(|m| m.row == row && m.start <= x)
+}
+
+#[test]
+fn ui_layout_reuses_matching_geometry_and_resets_on_dpi_change() {
+    let font = crate::app::font_spec(&wt_config::Settings::default(), 0.);
+    let mut r = Renderer::new(96., &font).unwrap();
+    let first = r.ui_layout("tab", &r.ui, 120., 20.).unwrap();
+    assert_eq!(first, r.ui_layout("tab", &r.ui, 120., 20.).unwrap());
+    assert_ne!(first, r.ui_layout("tab", &r.ui, 110., 20.).unwrap());
+    unsafe {
+        r.ui.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).unwrap();
+    }
+    assert_ne!(first, r.ui_layout("tab", &r.ui, 120., 20.).unwrap());
+    for i in 0..300 {
+        r.ui_layout(&format!("tab {i}"), &r.ui, 120., 20.).unwrap();
+    }
+    assert!(r.ui_layouts.borrow().len() <= 256);
+    r.set_dpi(144., &font).unwrap();
+    assert!(r.ui_layouts.borrow().is_empty());
 }
 
 #[test]

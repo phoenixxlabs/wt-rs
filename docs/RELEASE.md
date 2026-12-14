@@ -9,11 +9,11 @@ is optional. Check that rc.exe embeds the generated icon.
 ```powershell
 cargo fetch --locked
 .\scripts\update-notices.ps1 -Check
-.\scripts\package-release.ps1 -Tag v0.1.0
+.\scripts\package-release.ps1
 Get-FileHash .\dist\*.zip,.\dist\*.exe -Algorithm SHA256
 ```
 
-Use the tag that matches the workspace version. After dependency changes,
+For a tagged release, pass the matching workspace version with the `-Tag` option. After dependency changes,
 review each new licence and regenerate notices by dropping `-Check`. The
 script creates separate terminal and Azure add-on ZIPs. The former must
 exclude wt-azure.exe and the latter must exclude wt.exe. Setup bundles both components

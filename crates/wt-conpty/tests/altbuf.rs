@@ -64,20 +64,8 @@ fn phases(native: bool) -> (Vec<Snap>, Vec<bool>) {
     let (rows, cols) = (8usize, 70usize);
     let term = Arc::new(Mutex::new(Terminal::new(rows, cols, 200, Theme::default())));
     let slot: Arc<Mutex<Option<wt_conpty::PtyWriter>>> = Arc::new(Mutex::new(None));
-    let host: Option<Arc<dyn wt_conpty::ConsoleHost>> = if native {
-        let s2 = slot.clone();
-        Some(Arc::new(TermHost::new(
-            term.clone(),
-            move |resp| {
-                if let Some(w) = s2.lock().unwrap().as_ref() {
-                    w.write_response(resp);
-                }
-            },
-            || {},
-        )))
-    } else {
-        None
-    };
+    let host: Option<Arc<dyn wt_conpty::ConsoleHost>> =
+        if native { Some(Arc::new(TermHost::for_server(term.clone(), || {}))) } else { None };
     let t2 = term.clone();
     let s3 = slot.clone();
     let cmd = format!("\"{}\"", example_exe().display());

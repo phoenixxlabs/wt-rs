@@ -54,7 +54,7 @@ internal class SetupWindow
         Find<TextBlock>("Location").ToolTip=Install.Root;
         if (installed) {
             Text("Heading","Manage wt-rs");
-            Text("Intro","Update or repair the terminal and choose which extras to keep. Your settings and saved layouts stay in place.");
+            Text("Intro","Update without stopping your shells. Compatible windows switch automatically. Older windows use the new version on next launch.");
             primary.Content="Apply changes";
             remove.Visibility=Visibility.Visible;
             azure.IsChecked=File.Exists(Install.Azure);
@@ -144,7 +144,8 @@ internal class SetupWindow
     [STAThread]
     static int Main(string[] args)
     {
-        bool quiet=Array.IndexOf(args,"--quiet")>=0;
+        bool update=Array.IndexOf(args,"--update")>=0;
+        bool quiet=update || Array.IndexOf(args,"--quiet")>=0;
         bool uninstall=Array.IndexOf(args,"--uninstall")>=0;
         bool preview=args.Length==2 && args[0]=="--preview";
         try {
@@ -160,7 +161,11 @@ internal class SetupWindow
             using(var gate=new Mutex(false,@"Local\PhoenixxLabs.wt-rs.Setup")) {
                 if(!gate.WaitOne(0))throw new IOException("Another instance of wt-rs setup is already running.");
                 try {
-                    if(quiet) Install.Apply(uninstall,Array.IndexOf(args,"--azure")>=0,Array.IndexOf(args,"--desktop")>=0);
+                    if(update) {
+                        if(!Install.Installed || uninstall) throw new IOException("Update requires an existing installation.");
+                        Install.Apply(false,File.Exists(Install.Azure),File.Exists(Install.Link(Environment.SpecialFolder.DesktopDirectory)));
+                    }
+                    else if(quiet) Install.Apply(uninstall,Array.IndexOf(args,"--azure")>=0,Array.IndexOf(args,"--desktop")>=0);
                     else {
                         var ui=new SetupWindow(uninstall);
                         if(preview)ui.Preview(args[1]);else ui.window.ShowDialog();

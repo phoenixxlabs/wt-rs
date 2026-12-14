@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Move tabs to any window edge with **Layout** or Ctrl+Shift+L, resize the
+  sidebar and hover over a tab to read its full title.
+- Select multiple tabs, organise them in collapsible groups and rename tabs
+  and groups in place. Custom names take priority over application titles.
+- Drag a running terminal and its split panes between compatible windows.
+- Discover installed shells and open them from the profile submenu.
+- Resume closed windows, recover interrupted layouts and manage protected
+  named sessions.
+- Keep running shells connected while updating compatible installed windows.
+  Verify the installer size and SHA-256 digest before launching Setup.
+- Improve wheel scrolling, mouse reporting, selection and paste in interactive
+  applications. Right-click pastes after a successful automatic copy.
+- Batch output notifications, skip redundant redraws and reuse tab text
+  layouts. Release idle graphics resources without forcing shells out of RAM.
+- Reload settings on file changes and save changed recovery layouts in the background.
+- Handle a missing registry key when installing Azure for the first time.
+
 ## 0.1.0
 
 - Run Windows shells in tabs and split panes with native text rendering.

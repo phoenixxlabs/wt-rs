@@ -17,8 +17,8 @@ pub const WM_APP_PANE_EXIT: u32 = 0x8000 + 2;
 pub const WM_APP_RELAYOUT: u32 = 0x8000 + 3;
 
 /// Pane ids are unique in the process, not in a window: a tab can move to another window.
+pub(crate) static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 pub fn next_id() -> PaneId {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -27,14 +27,15 @@ pub fn next_id() -> PaneId {
 pub struct Notify {
     pub hwnd: AtomicIsize,
     pub pending: AtomicBool,
+    pub(crate) exit: Mutex<(Option<u32>, Option<crate::live::Output>)>,
 }
 
 impl Notify {
     pub fn new() -> Arc<Notify> {
-        Arc::new(Notify { hwnd: AtomicIsize::new(0), pending: AtomicBool::new(false) })
+        Arc::new(Notify { hwnd: AtomicIsize::new(0), pending: AtomicBool::new(false), exit: Mutex::default() })
     }
     pub fn for_window(hwnd: isize) -> Arc<Notify> {
-        Arc::new(Notify { hwnd: AtomicIsize::new(hwnd), pending: AtomicBool::new(false) })
+        Arc::new(Notify { hwnd: AtomicIsize::new(hwnd), pending: AtomicBool::new(false), exit: Mutex::default() })
     }
     fn hwnd(&self) -> HWND {
         HWND(self.hwnd.load(Ordering::Relaxed) as *mut std::ffi::c_void)
@@ -47,6 +48,12 @@ impl Notify {
         }
     }
     pub fn exited(&self, id: PaneId, code: u32) {
+        let mut exit = self.exit.lock().unwrap();
+        exit.0 = Some(code);
+        if let Some(out) = &exit.1 {
+            out.exit(id, code);
+            return;
+        }
         unsafe {
             let _ = PostMessageW(Some(self.hwnd()), WM_APP_PANE_EXIT, WPARAM(id as usize), LPARAM(code as isize));
         }
@@ -70,11 +77,11 @@ pub struct FindState {
 pub struct Pane {
     pub id: PaneId,
     pub term: Arc<Mutex<Terminal>>,
-    pub pty: Pty,
-    pub writer: PtyWriter,
+    pub connection: crate::live::Connection,
     pub eff: EffectiveProfile,
     pub exited: Option<u32>,
     pub selection: Option<Selection>,
+    pub auto_copied: bool,
     pub sel_drag: SelDrag,
     /// Anchor word for double-click-drag selection.
     pub word_anchor: Option<(u64, usize, usize)>,
@@ -89,10 +96,13 @@ pub struct Pane {
     pub bell: bool,
     #[allow(dead_code)]
     pub unread_output: bool,
+    pub last_cwd: Option<String>,
+    pub last_progress: (wt_term::ProgressState, u8),
     pub cols: usize,
     pub rows: usize,
     #[allow(dead_code)]
     pub session_guid: String,
+    pub launch_dir: Option<String>,
     pub notify: Arc<Notify>,
 }
 
@@ -218,17 +228,8 @@ impl Pane {
         let n1 = notify.clone();
         let n2 = notify.clone();
         let native_host: Option<Arc<dyn ConsoleHost>> = if native_console_enabled() {
-            let ws = writer_slot.clone();
-            let n = notify.clone();
-            Some(Arc::new(TermHost::new(
-                term.clone(),
-                move |resp| {
-                    if let Some(w) = ws.lock().unwrap().as_ref() {
-                        w.write_response(resp);
-                    }
-                },
-                move || n.wake(),
-            )))
+            let wake = notify.clone();
+            Some(Arc::new(TermHost::for_server(term.clone(), move || wake.wake())))
         } else {
             None
         };
@@ -263,11 +264,11 @@ impl Pane {
         Ok(Pane {
             id,
             term,
-            pty,
-            writer,
+            connection: crate::live::Connection::Local(pty),
             eff: eff.clone(),
             exited: None,
             selection: None,
+            auto_copied: false,
             sel_drag: SelDrag::None,
             word_anchor: None,
             sel_mode: SelMode::Cells,
@@ -279,9 +280,12 @@ impl Pane {
             last_activity: Instant::now(),
             bell: false,
             unread_output: false,
+            last_cwd: None,
+            last_progress: (wt_term::ProgressState::None, 0),
             cols,
             rows,
             session_guid,
+            launch_dir: cwd_for_process.or_else(|| std::env::current_dir().ok()?.to_str().map(str::to_owned)),
             notify: kept,
         })
     }
@@ -334,11 +338,11 @@ impl Pane {
         Ok(Pane {
             id,
             term,
-            pty,
-            writer,
+            connection: crate::live::Connection::Local(pty),
             eff: eff.clone(),
             exited: None,
             selection: None,
+            auto_copied: false,
             sel_drag: SelDrag::None,
             word_anchor: None,
             sel_mode: SelMode::Cells,
@@ -350,22 +354,25 @@ impl Pane {
             last_activity: Instant::now(),
             bell: false,
             unread_output: false,
+            last_cwd: None,
+            last_progress: (wt_term::ProgressState::None, 0),
             cols,
             rows,
             session_guid: new_guid(id),
+            launch_dir: None,
             notify: kept,
         })
     }
 
     pub fn write(&self, data: &[u8]) {
         if self.exited.is_none() {
-            self.writer.write(data);
+            self.connection.write(data);
         }
     }
 
     pub fn send_break(&self) {
         if self.exited.is_none() {
-            self.writer.send_break();
+            self.connection.send_break();
         }
     }
 
@@ -377,19 +384,28 @@ impl Pane {
         self.rows = rows;
         self.cols = cols;
         self.term.lock().unwrap().resize(rows, cols);
-        self.pty.resize(rows as u16, cols as u16);
+        self.connection.resize(rows as u16, cols as u16);
+    }
+
+    pub fn recovery_dir(&self) -> Option<String> {
+        let reported = self.term.lock().unwrap().cwd.clone();
+        reported.or_else(|| self.launch_dir.clone()).filter(|p| crate::recovery::local_dir(p))
     }
 
     pub fn title(&self) -> String {
         let t = self.term.lock().unwrap();
+        if let Some(name) = self.eff.profile.tab_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return name.to_owned();
+        }
         if !self.eff.profile.suppress_application_title && !t.title.is_empty() {
             return t.title.clone();
         }
-        self.eff.profile.tab_title.clone().unwrap_or_else(|| self.eff.profile.name.clone())
+        self.eff.profile.name.clone()
     }
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.auto_copied = false;
         self.sel_drag = SelDrag::None;
         self.word_anchor = None;
     }

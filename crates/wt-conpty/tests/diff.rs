@@ -102,20 +102,8 @@ pub fn run(native: bool, cols: usize, rows: usize, cmd: &str, steps: &[Step]) ->
     ];
     let t2 = term.clone();
     let slot: Arc<Mutex<Option<wt_conpty::PtyWriter>>> = Arc::new(Mutex::new(None));
-    let native_host: Option<Arc<dyn wt_conpty::ConsoleHost>> = if native {
-        let s2 = slot.clone();
-        Some(Arc::new(TermHost::new(
-            term.clone(),
-            move |resp| {
-                if let Some(w) = s2.lock().unwrap().as_ref() {
-                    w.write_response(resp);
-                }
-            },
-            || {},
-        )))
-    } else {
-        None
-    };
+    let native_host: Option<Arc<dyn wt_conpty::ConsoleHost>> =
+        if native { Some(Arc::new(TermHost::for_server(term.clone(), || {}))) } else { None };
     let s3 = slot.clone();
     let pty = Pty::spawn(
         SpawnOptions { command_line: cmd, cwd: Some("C:\\Windows"), env: &env, rows: rows as u16, cols: cols as u16, native_host },
@@ -736,6 +724,9 @@ fn cmd_rs_own_line_editor() {
     let long: &'static str = Box::leak(format!("echo {}end\r", "y".repeat(150)).into_boxed_str());
     let steps = [
         Send("echo one two\r"),
+        // The editor can still be initialising under load. Wait for both
+        // the echoed command and its output before exercising the keys.
+        WaitCount("one two", 2),
         Send("echo abc"),
         Send("\x1b[D\x1b[D"),
         Send("X"),
@@ -748,13 +739,18 @@ fn cmd_rs_own_line_editor() {
         Send("\x1b[3~\x1b[3~"),
         Send("\x05"),
         Send("!\r"),
+        WaitCount("mid!", 2),
         Send(long),
+        WaitCount("yyend", 2),
         Send("\x12"),
         Send("aXb"),
         Send("\r"),
+        WaitCount("aXbc", 3),
         Send("nosuchcommand-xyz"),
+        WaitText("nosuchcommand-xyz"),
         Send("\x03"),
         Send("echo next\r"),
+        WaitCount("next", 2),
     ];
     let shot = same_program("cmd-rs own editor", &exe, &cmd, 80, 30, &steps);
     assert_eq!(shot.lines.iter().filter(|l| *l == "one two").count(), 2, "{shot}");

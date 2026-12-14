@@ -5,7 +5,7 @@ use wt_config::Direction;
 
 pub type PaneId = u32;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Axis {
     /// Children side by side (a on the left, b on the right).
     Horizontal,
@@ -13,7 +13,7 @@ pub enum Axis {
     Vertical,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Node {
     Leaf(PaneId),
     Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },

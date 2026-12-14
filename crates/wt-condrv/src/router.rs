@@ -175,6 +175,9 @@ fn paint(t: &Terminal) -> String {
 }
 
 impl ConsoleHost for Router {
+    fn take_replies(&self) -> Vec<u8> {
+        self.primary.take_replies()
+    }
     fn output(&self, bytes: &[u8]) {
         let (sel, active, buf) = self.route();
         match buf {

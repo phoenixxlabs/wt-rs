@@ -57,9 +57,10 @@ internal static class Install
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
-    static void Shortcut(Folder folder, bool want, Stack<Action> undo, List<string> backups)
+    static void Shortcut(Folder folder, bool want, Stack<Action> undo, List<string> backups, bool resume=false)
     {
         string link = Link(folder);
+        if (resume) link=Path.Combine(Path.GetDirectoryName(link),"Resume wt-rs.lnk");
         if (!want && !File.Exists(link)) return;
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
         if (File.Exists(link)) {
@@ -75,7 +76,8 @@ internal static class Install
             lnk.TargetPath = Terminal;
             lnk.WorkingDirectory = Environment.GetFolderPath(Folder.UserProfile);
             lnk.IconLocation = Terminal + ",0";
-            lnk.Description = "wt-rs terminal";
+            lnk.Description = resume ? "Resume the last closed wt-rs window" : "wt-rs terminal";
+            if (resume) lnk.Arguments="--restore";
             lnk.Save();
         };
         Swap(link, want ? save : null, undo, backups);
@@ -83,6 +85,39 @@ internal static class Install
 
     static readonly string Commands = Path.Combine(Root,"bin");
     const string PathFlag = "AzurePathAdded";
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+
+    delegate bool WindowCallback(IntPtr hwnd, IntPtr param);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool EnumWindows(WindowCallback callback, IntPtr param);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int length);
+
+    // Notify after committing the version marker. Include windows hidden in the tray.
+    static void NotifyInstalledProcesses()
+    {
+        const uint Installed = 0x8000 + 144;
+        var targets = new System.Collections.Generic.HashSet<int>();
+        foreach (Process process in Process.GetProcessesByName("wt")) using (process) {
+            try {
+                if (String.Equals(process.MainModule.FileName,Terminal,StringComparison.OrdinalIgnoreCase))
+                    targets.Add(process.Id);
+            } catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {}
+        }
+        if (targets.Count == 0) return;
+        var name = new System.Text.StringBuilder(64);
+        EnumWindows(delegate(IntPtr hwnd, IntPtr param) {
+            int pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (targets.Contains(pid) && GetClassName(hwnd,name,name.Capacity) > 0 && name.ToString() == "WtRsWindow")
+                PostMessage(hwnd,Installed,IntPtr.Zero,IntPtr.Zero);
+            return true;
+        },IntPtr.Zero);
+    }
+
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
     static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wparam, string lparam, uint flags, uint timeout, out IntPtr result);
 
@@ -103,7 +138,7 @@ internal static class Install
             var kind = raw==null ? RegistryValueKind.ExpandString : env.GetValueKind("Path");
             var parts = new List<string>((raw??"").Split(';'));
             int i = parts.FindLastIndex(p => String.Equals(Environment.ExpandEnvironmentVariables(p).Trim('"').TrimEnd('\\'),Commands,StringComparison.OrdinalIgnoreCase));
-            bool added = (int)Registry.GetValue(@"HKEY_CURRENT_USER\"+Key,PathFlag,0)==1;
+            bool added = Object.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\"+Key,PathFlag,null),1);
             string next = raw;
             if (enable && i<0) {
                 next = String.IsNullOrEmpty(raw) ? Commands : raw+";"+Commands;
@@ -169,7 +204,7 @@ internal static class Install
             if (Directory.Exists(dir) && (File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0)
                 throw new IOException("Choose a regular installation folder. Setup will not follow a folder link.");
         }
-        foreach (string path in new[]{Terminal,Azure}) {
+        if (remove) foreach (string path in new[]{Terminal,Azure}) {
             if (File.Exists(path)) {
                 try { using (File.Open(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {} }
                 catch (IOException) { throw new IOException("Close wt-rs and Azure Cloud Shell normally, then try again. Setup will not close your sessions."); }
@@ -189,17 +224,30 @@ internal static class Install
                 Swap(Path.Combine(Root,file),include ? extract : null,undo,backups);
             }
             Shortcut(Folder.Programs,!remove,undo,backups);
+            Shortcut(Folder.Programs,!remove,undo,backups,true);
             Shortcut(Folder.DesktopDirectory,!remove && desktop,undo,backups);
             Register(remove,azure,undo,backups);
+            // Commit signal for running windows, only after the installation is complete.
+            Action<string> stamp = delegate(string path) { File.WriteAllText(path,Version); };
+            Swap(Path.Combine(Root,"wt-live.version"),remove ? null : stamp,undo,backups);
         } catch {
             bool failed = false;
             while (undo.Count>0) try { undo.Pop()(); } catch { failed=true; }
             if (failed) throw new IOException("Rollback was incomplete. Keep the .old files in the installation folder for recovery.");
             throw;
         }
+        if (!remove) NotifyInstalledProcesses();
         IntPtr result;
         SendMessageTimeout(new IntPtr(0xffff),0x1a,IntPtr.Zero,"Environment",2,100,out result);
-        foreach (string path in backups) try { File.Delete(path); } catch (IOException) {}
+        foreach (string image in new[]{Terminal,Azure}) {
+            if (!Directory.Exists(Root)) continue;
+            foreach (string path in Directory.GetFiles(Root,Path.GetFileName(image)+".*.old")) {
+                Guid id;
+                if (Guid.TryParseExact(Path.GetExtension(Path.GetFileNameWithoutExtension(path)).TrimStart('.'),"N",out id))
+                    backups.Add(path);
+            }
+        }
+        foreach (string path in backups) try { File.Delete(path); } catch (IOException) {} catch (UnauthorizedAccessException) {}
         foreach (string dir in remove ? new[]{Commands,images,docs,Root} : new[]{Commands}) {
             try { if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length==0) Directory.Delete(dir); }
             catch (IOException) {}
