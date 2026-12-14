@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.33
+
+- Restore closed windows, tabs and split panes from Recently Closed, or
+  permanently remove individual entries. Named saves remain separate.
+- Closing a pane disconnects its attached SSH client. Restoring a shell
+  does not replay SSH commands typed at its prompt.
+- Keep a window and its running sessions in the tray with explicit consent.
+  Ask before restoring SSH and custom command profiles.
+- Apply the final terminal size after dragging. Keep scrolled conversations
+  anchored during reflow and preserve cursor position after wide characters.
+- Resume identified Windows Claude Code conversations from encrypted
+  sessions, including individual split panes, and skip running copies.
+- Close selected tabs together and checkpoint remaining sessions before
+  retiring their shells. Reject stale confirmations after pane changes.
+- Handle shell exits during live handoff once. Keep failed shell output
+  available for copying and let Enter restart the current profile.
+- Save the layout and exit without prompting when automatic recovery and
+  restore on launch are enabled. Both default to on. Reopen fresh shells
+  with the saved tabs, splits and collapsed groups on the next launch.
+- Restore a closed window on an ordinary relaunch even when another wt-rs
+  window is still open.
+- Reuse compatible shell hosts across live updates, stream terminal snapshots
+  and share identical scrollback data again after moving tabs.
+
 ## 0.1.25
 
 - Move tabs to any window edge with **Layout** or Ctrl+Shift+L, resize the

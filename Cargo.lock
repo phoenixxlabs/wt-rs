@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "wt"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "serde",
  "serde_json",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "wt-azure"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "serde_json",
  "windows",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "wt-condrv"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "unicode-width",
  "windows",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "wt-config"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "serde",
  "serde_json",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "wt-conpty"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "windows",
  "wt-condrv",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "wt-term"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "miniz_oxide 0.9.1",
  "png",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "wt-vt"
-version = "0.1.25"
+version = "0.1.33"
 dependencies = [
  "serde",
 ]
