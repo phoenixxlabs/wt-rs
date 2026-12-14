@@ -57,13 +57,15 @@ use an explicit path because Windows Terminal uses the same executable name.
 ```
 
 Press **Ctrl+Shift+P** for the command palette or **Ctrl+Shift+,** for settings.
-Use **Alt+Shift+D** to split the current tab. Enable `restoreLayout` to reopen
-the last window's layout with fresh shells.
+Use **Alt+Shift+D** to split the current tab. With automatic recovery and
+`restoreLayout` enabled (the defaults), closing the window ends its shells
+without prompting. A normal launch reopens the last layout with fresh shells.
 
 ## Resume a window
 
-Open **Sessions** beside the new-tab button to save and reopen a named
-workspace. Start **Resume wt-rs** or run `wt.exe --restore` for the last
+Open the arrow beside **+** and choose **Recently Closed** to restore a tab,
+split pane or window. Choose **Remove an entry** to permanently delete a
+saved layout from that history. Use **Saved sessions** for named workspaces. Start **Resume wt-rs** or run `wt.exe --restore` for the last
 closed window. See [session recovery](docs/GUIDE.md#session-recovery) for
 storage, limits and privacy settings.
 

@@ -87,6 +87,10 @@ fn root() -> io::Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or(ErrorKind::NotFound)?;
     Ok(local.join("wt-rs").join("recovery"))
 }
+fn closed_tabs(id: &str) -> bool {
+    // The dot is outside the alphabet allowed for user-named saves.
+    id.strip_prefix("tab.").is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 fn valid(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
@@ -107,6 +111,9 @@ struct Entry {
 impl Entry {
     fn automatic(&self) -> bool {
         self.id.starts_with("auto-")
+    }
+    fn recent(&self) -> bool {
+        self.automatic() || closed_tabs(&self.id)
     }
     fn age(&self) -> String {
         let minutes = self.modified.elapsed().unwrap_or_default().as_secs() / 60;
@@ -143,7 +150,7 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
         else {
             continue;
         };
-        if !valid(id) || !matches!(File::open(path.with_extension("live")),Err(e) if e.kind()==ErrorKind::NotFound) {
+        if !(valid(id) || closed_tabs(id)) || !matches!(File::open(path.with_extension("live")),Err(e) if e.kind()==ErrorKind::NotFound) {
             continue;
         }
         let Ok(meta) = path.symlink_metadata() else { continue };
@@ -155,11 +162,30 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(list)
 }
 fn prune(dir: &Path) -> io::Result<()> {
-    for entry in entries(dir)?.into_iter().filter(Entry::automatic).skip(KEEP) {
-        fs::remove_file(entry.path)?;
+    // Tab churn must not evict the last window used for startup recovery.
+    let mut windows = 0;
+    let mut tabs = 0;
+    for entry in entries(dir)?.into_iter().filter(Entry::recent) {
+        let count = if entry.automatic() { &mut windows } else { &mut tabs };
+        *count += 1;
+        if *count > KEEP {
+            remove_entry(entry)?;
+        }
     }
     Ok(())
 }
+fn remove_entry(entry: Entry) -> io::Result<()> {
+    fs::remove_file(&entry.path)?;
+    CLOSED.with(|q| q.borrow_mut().retain(|p| p != &entry.path));
+    Ok(())
+}
+fn store_tabs(dir: &Path, s: &Session) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let dest = point(dir, &format!("tab.{}", nonce()?));
+    wt_config::atomic_write(&dest, &encode(s)?)?;
+    prune(dir)
+}
+
 pub(crate) fn save_named(dir: &Path, name: &str, s: &Session) -> io::Result<()> {
     let id = name.to_ascii_lowercase();
     if !valid(&id) || id.starts_with("auto-") {
@@ -179,16 +205,41 @@ pub(crate) fn save_named(dir: &Path, name: &str, s: &Session) -> io::Result<()> 
     }
     Ok(())
 }
+thread_local! {
+    // Only remember windows closed by this UI process. Unrelated launches
+    // must not keep cloning the most recent disk checkpoint.
+    static CLOSED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn take_closed() -> Option<Session> {
+    if CLOSED.with(|q| q.borrow().is_empty()) {
+        return None;
+    }
+    let dir = root().ok()?;
+    let available = entries(&dir).ok()?;
+    while let Some(path) = CLOSED.with(|q| q.borrow_mut().pop()) {
+        if available.iter().any(|e| e.path == path) {
+            if let Ok(session) = load(&path) {
+                return Some(session);
+            }
+        }
+    }
+    None
+}
+
 fn lookup(dir: &Path, name: &str) -> io::Result<Session> {
     for e in entries(dir)? {
         if name.is_empty() {
             if e.automatic() {
                 if let Ok(s) = load(&e.path) {
+                    CLOSED.with(|q| q.borrow_mut().retain(|p| p != &e.path));
                     return Ok(s);
                 }
             }
         } else if e.id.eq_ignore_ascii_case(name) {
-            return load(&e.path);
+            let session = load(&e.path)?;
+            CLOSED.with(|q| q.borrow_mut().retain(|p| p != &e.path));
+            return Ok(session);
         }
     }
     Err(Error::other("No matching closed window or saved session"))
@@ -249,21 +300,23 @@ impl Files {
             let _ = fs::remove_file(&active.path);
         }
     }
-    fn checkpoint(&mut self, s: Session, closing: bool) -> io::Result<()> {
+    fn checkpoint(&mut self, s: Session, closing: bool) -> io::Result<Option<PathBuf>> {
         let dir = root()?;
         if self.active.is_none() {
             if s.tabs.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             self.active = Some(Active::start(&dir)?);
             let _ = prune(&dir);
         }
-        let result = self.active.as_mut().unwrap().write(s, closing);
+        // Retain ownership on failure. The window stays open for a retry.
+        self.active.as_mut().unwrap().write(s, closing)?;
         if closing {
-            self.active.take();
+            let closed = self.active.take().map(|a| a.path);
             let _ = prune(&dir);
+            return Ok(closed);
         }
-        result
+        Ok(None)
     }
 }
 
@@ -301,6 +354,7 @@ impl Worker {
                     false
                 } else if let Some(mut snapshot) = job.snapshot {
                     filter_dirs(&mut snapshot);
+                    crate::claude::capture(&mut snapshot);
                     job.files.checkpoint(snapshot, false).is_err()
                 } else {
                     job.files.discard();
@@ -373,6 +427,7 @@ pub enum Action {
     Save,
     Restore(String),
     DeleteMenu,
+    Recent(bool),
     Delete(String),
     Undo,
     Off,
@@ -447,16 +502,34 @@ impl App {
         version
     }
 
-    pub fn checkpoint(&mut self, closing: bool) {
+    pub(crate) fn resumes_on_launch(&self) -> bool {
+        !self.recovery.off && self.settings.session_recovery && self.settings.restore_layout
+    }
+
+    pub fn checkpoint(&mut self, closing: bool) -> bool {
         self.recovery.drain();
         if self.recovery.off || !self.settings.session_recovery {
             self.recovery.discard();
-            return;
+            return true;
         }
         let session = self.session();
-        if self.recovery.files.checkpoint(session, closing).is_err() {
-            self.warn_recovery();
+        match self.recovery.files.checkpoint(session, closing) {
+            Ok(Some(path)) if self.resumes_on_launch() => CLOSED.with(|q| {
+                let mut closed = q.borrow_mut();
+                if closed.len() >= KEEP {
+                    closed.remove(0);
+                }
+                closed.push(path);
+            }),
+            Ok(_) => {}
+            Err(_) => {
+                if !closing {
+                    self.warn_recovery();
+                }
+                return false;
+            }
         }
+        true
     }
     fn warn_recovery(&mut self) {
         if !self.recovery.warned {
@@ -484,18 +557,38 @@ impl App {
             self.toast("Unable to start any saved profiles");
             return false;
         }
-        if let Some(id) = previous {
+        if let Some(id) = previous.filter(|_| self.tabs.len() > before.len()) {
             self.recovery.undo = Some((id, self.tabs.iter().map(|t| t.id).filter(|id| !before.contains(id)).collect()));
         }
         true
     }
+    pub(crate) fn remember_closed(&mut self, snapshot: Option<Session>) {
+        if let Some(s) = snapshot {
+            if root().and_then(|dir| store_tabs(&dir, &s)).is_err() {
+                self.toast("Could not add this layout to Recently Closed.");
+            }
+        }
+    }
+
     pub(crate) fn session_library(&mut self, dir: &Path, deleting: bool) {
+        self.show_library(dir, deleting, false);
+    }
+    pub(crate) fn show_library(&mut self, dir: &Path, deleting: bool, recent: bool) {
         let cmd = Cmd::Recovery;
         let automatic = !self.recovery.off && self.settings.session_recovery;
-        let mut p = crate::sessions_ui::Panel::saved(deleting, automatic);
-        if deleting {
+        let mut p =
+            if recent { crate::sessions_ui::Panel::recent(deleting) } else { crate::sessions_ui::Panel::saved(deleting, automatic) };
+        if recent {
+            if deleting {
+                p.action("\u{E72B}", "Back to Recently Closed", cmd(Action::Recent(false)));
+            } else {
+                p.action("\u{E74D}", "Remove an entry", cmd(Action::Recent(true)));
+                p.action("\u{E81C}", "Saved sessions", cmd(Action::Menu));
+            }
+        } else if deleting {
             p.action("\u{E72B}", "Back to sessions", cmd(Action::Menu));
         } else {
+            p.action("\u{E74B}", "Keep sessions running in tray", Cmd::KeepRunning);
             p.action("\u{E7A7}", "Resume last window", cmd(Action::Restore(String::new())));
             p.action("\u{E74E}", "Save current session", cmd(Action::Save));
             if self.recovery.undo.is_some() {
@@ -505,6 +598,7 @@ impl App {
                     Cmd::ConfirmRecovery("Close the restored tabs and any work running in them?".into(), Action::Undo),
                 );
             }
+            p.action("\u{E81C}", "Recently Closed", cmd(Action::Recent(false)));
             p.action("\u{E74D}", "Delete a session", cmd(Action::DeleteMenu));
             if automatic {
                 p.action("\u{E769}", "Turn off auto recovery", cmd(Action::Off));
@@ -517,8 +611,9 @@ impl App {
                 return;
             }
         };
-        if all.is_empty() && !deleting {
-            p.rows.swap(0, 1);
+        let all: Vec<_> = all.into_iter().filter(|e| e.recent() == recent).collect();
+        if all.is_empty() && !deleting && !recent {
+            p.rows.swap(1, 2);
         }
         for entry in all {
             let auto = entry.automatic();
@@ -528,24 +623,43 @@ impl App {
                 .and_then(|t| t.title.as_deref().or(t.group.as_deref()).or_else(|| Path::new(t.cwd.as_deref()?).file_name()?.to_str()))
                 .filter(|t| !t.is_empty())
                 .unwrap_or("Closed window");
-            let name = if auto { title.to_owned() } else { entry.id.clone() };
+            let name = if recent { title.to_owned() } else { entry.id.clone() };
             let count = match session.as_ref().map(|s| s.tabs.len()) {
                 Some(1) => "1 tab".into(),
                 Some(n) => format!("{n} tabs"),
                 None => "Unreadable".into(),
             };
-            let detail = format!("{count}  \u{2022}  {}  \u{2022}  {}", entry.age(), if auto { "Automatic" } else { "Named" });
+            let count = if session.as_ref().is_some_and(|s| s.tabs.iter().any(|t| !t.claude.is_empty())) {
+                format!("{count} with Claude")
+            } else {
+                count
+            };
+            let detail = format!(
+                "{count}  \u{2022}  {}  \u{2022}  {}",
+                entry.age(),
+                if auto {
+                    "Window"
+                } else if recent {
+                    "Closed tabs"
+                } else {
+                    "Named"
+                }
+            );
             let action = if deleting {
-                Cmd::ConfirmRecovery(format!("Delete {name} ({detail})?"), Action::Delete(entry.id))
+                Cmd::ConfirmRecovery(format!("Permanently remove {name} ({detail})? This cannot be undone."), Action::Delete(entry.id))
             } else {
                 cmd(Action::Restore(entry.id))
             };
-            p.entry(if auto { "\u{E81C}" } else { "\u{E74E}" }, name, detail, if deleting { "Delete" } else { "Restore" }, action);
+            p.entry(if recent { "\u{E81C}" } else { "\u{E74E}" }, name, detail, if deleting { "Delete" } else { "Restore" }, action);
         }
         self.overlay = p.open();
     }
     pub fn recovery_action(&mut self, action: Action) {
         match action {
+            Action::Recent(deleting) => match root() {
+                Ok(dir) => self.show_library(&dir, deleting, true),
+                Err(e) => self.toast(&e.to_string()),
+            },
             Action::Menu | Action::DeleteMenu => match root() {
                 Ok(dir) => self.session_library(&dir, matches!(action, Action::DeleteMenu)),
                 Err(e) => self.toast(&e.to_string()),
@@ -558,8 +672,11 @@ impl App {
                 let result = root()
                     .and_then(|dir| entries(&dir))
                     .and_then(|all| all.into_iter().find(|e| e.id == id).ok_or_else(|| ErrorKind::NotFound.into()))
-                    .and_then(|e| fs::remove_file(e.path));
-                self.toast(if result.is_ok() { "Session deleted" } else { "Could not delete session" });
+                    .and_then(remove_entry);
+                if result.is_ok() && (closed_tabs(&id) || id.starts_with("auto-")) {
+                    self.recovery_action(Action::Recent(false));
+                }
+                self.toast(if result.is_ok() { "Session permanently removed" } else { "Could not delete session" });
             }
             Action::Off => {
                 self.recovery.off = true;
@@ -677,6 +794,43 @@ mod tests {
         assert_eq!(lookup(&dir.0, "").unwrap(), sample());
         assert!(lookup(&dir.0, "auto-0000000000000000").is_err());
     }
+    #[test]
+    fn tab_history_is_encrypted_bounded_and_excluded_from_startup() {
+        let dir = Scratch::new();
+        let s = sample();
+        save_named(&dir.0, "keep", &s).unwrap();
+        assert!(save_named(&dir.0, "tab.0123456789abcdef", &s).is_err());
+        for _ in 0..KEEP + 3 {
+            store_tabs(&dir.0, &s).unwrap();
+        }
+        assert!(lookup(&dir.0, "").is_err());
+        let mut history: Vec<_> = entries(&dir.0).unwrap().into_iter().filter(Entry::recent).collect();
+        assert_eq!(history.len(), KEEP);
+        let entry = history.pop().unwrap();
+        let id = entry.id.clone();
+        assert_eq!(lookup(&dir.0, &id).unwrap(), s);
+        assert!(!String::from_utf8_lossy(&fs::read(&entry.path).unwrap()).contains("Sensitive project name"));
+        remove_entry(entry).unwrap();
+        assert!(lookup(&dir.0, &id).is_err());
+        assert_eq!(lookup(&dir.0, "keep").unwrap(), s);
+        assert_eq!(entries(&dir.0).unwrap().len(), KEEP);
+    }
+
+    #[test]
+    fn removing_a_window_also_forgets_the_relaunch_queue() {
+        let dir = Scratch::new();
+        let mut active = Active::start(&dir.0).unwrap();
+        active.write(sample(), true).unwrap();
+        let path = active.path.clone();
+        drop(active);
+        CLOSED.with(|q| q.borrow_mut().push(path.clone()));
+        let entry = entries(&dir.0).unwrap().pop().unwrap();
+        remove_entry(entry).unwrap();
+        assert!(!path.exists());
+        assert!(lookup(&dir.0, "").is_err());
+        CLOSED.with(|q| assert!(!q.borrow().contains(&path)));
+    }
+
     #[test]
     fn automatic_limit_excludes_open_and_named_points() {
         let dir = Scratch::new();

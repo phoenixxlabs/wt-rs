@@ -101,6 +101,38 @@ Set-Content -LiteralPath $settings -Encoding ascii -Value '{"restoreLayout":true
 $auto=Start-TestTerminal '--cols 95'
 Assert-Recovery ([LiveKeys]::Title($h) -eq 'PhoenixxLabs Build') 'Restore tabs on launch uses the latest closed checkpoint'
 Close-TestTerminal $auto
+
+# A plain launch forwarded to a surviving window should consume the closed
+# layout once. An explicit profile must not steal it.
+$env:WT_RS_OWN_PROCESS=$null
+$shared=Start-TestTerminal '--cols 95'
+$originalWindow=$h
+function Start-ForwardedWindow([string]$options){
+    $start=@{FilePath=$exe;WindowStyle='Hidden';PassThru=$true}
+    if($options){$start.ArgumentList=$options}
+    $launcher=Start-Process @start
+    Assert-Recovery ($launcher.WaitForExit(9000)) 'Secondary launch forwarded to the original process'
+    Start-Sleep -Milliseconds 600
+}
+function Get-SharedWindows {
+    for($i=0;$i -lt 4;$i++){
+        $win=[LiveKeys]::Window($shared.Id,$i)
+        if($win -eq [IntPtr]::Zero){break}
+        $win
+    }
+}
+Start-ForwardedWindow '-p "Command Prompt"'
+$other=@(Get-SharedWindows | Where-Object {$_ -ne $originalWindow})[0]
+Assert-Recovery ($other -and [LiveKeys]::Title($other) -ne 'PhoenixxLabs Build') 'Explicit profile opens a separate fresh window'
+[void][LiveKeys]::SendMessage($originalWindow,16,0,0)
+Assert-Recovery (@(Get-SharedWindows).Count -eq 1) 'Close leaves the other window running'
+Start-ForwardedWindow ''
+Start-ForwardedWindow ''
+$restored=@(Get-SharedWindows | Where-Object {[LiveKeys]::Title($_) -eq 'PhoenixxLabs Build'})
+Assert-Recovery ($restored.Count -eq 1 -and @(Get-SharedWindows).Count -eq 3) 'Relaunch restores the closed layout only once'
+foreach($win in @(Get-SharedWindows)){[void][LiveKeys]::SendMessage($win,16,0,0)}
+Assert-Recovery ($shared.WaitForExit(9000)) 'Shared process exits with the last window'
+$env:WT_RS_OWN_PROCESS='1'
 Set-Content -LiteralPath $settings -Encoding ascii -Value '{"restoreLayout":false,"sessionRecovery":false}'
 $count=@(Get-ChildItem $store -Filter '*.wrs').Count
 $fresh=Start-TestTerminal '--cols 95'

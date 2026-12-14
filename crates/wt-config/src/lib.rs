@@ -204,7 +204,7 @@ impl Default for Settings {
             focus_follow_mouse: false,
             minimize_to_tray: false,
             launch_mode: "default".into(),
-            restore_layout: false,
+            restore_layout: true,
             session_recovery: true,
             remove_trailing_whitespace_on_paste: true,
             smart_url_open: true,

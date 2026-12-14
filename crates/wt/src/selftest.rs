@@ -587,6 +587,23 @@ pub fn run(out: &str) -> Result<String, String> {
         );
         app.on_key_down(VK_ESCAPE_U16);
         r.check("cancel preserves all saved sessions", std::fs::read_dir(&dir).is_ok_and(|files| files.count() == 3));
+        app.show_library(&dir, false, true);
+        r.check("Recently Closed excludes named sessions", matches!(&app.overlay,Overlay::Sessions(p) if p.rows.len()==p.actions));
+        let recent = dir.join("point-tab.0123456789abcdef.wrs");
+        std::fs::copy(dir.join("point-frontend.wrs"), &recent).map_err(|e| e.to_string())?;
+        app.show_library(&dir, false, true);
+        r.check(
+            "recent tab has a restore action",
+            matches!(&app.overlay,Overlay::Sessions(p) if p.rows.len()==p.actions+1 &&
+            matches!(&p.rows[p.actions].cmd,Cmd::Recovery(crate::recovery::Action::Restore(id)) if id=="tab.0123456789abcdef")),
+        );
+        app.show_library(&dir, true, true);
+        r.check(
+            "recent removal requires confirmation",
+            matches!(&app.overlay,Overlay::Sessions(p) if
+            matches!(&p.rows[p.actions].cmd,Cmd::ConfirmRecovery(_,crate::recovery::Action::Delete(id)) if id=="tab.0123456789abcdef")),
+        );
+        app.overlay = Overlay::None;
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
     }
     app.commit_name(first, &NameTarget::Group("PhoenixxLabs".into()), "Development");
@@ -656,6 +673,29 @@ pub fn run(out: &str) -> Result<String, String> {
             app.tabs[1].id == first && app.active == 1 && app.tabs[1].group.as_deref() == Some("PhoenixxLabs"),
         );
         app.run_cmd(Cmd::PlaceBefore(first, false, Some(second)));
+    }
+    // Intermediate frame sizes must not interleave PTY redraws.
+    {
+        let id = app.tabs[app.active].focus;
+        let width = app.width;
+        let cols = app.panes[&id].cols;
+        app.sizing_window = true;
+        for step in 1..=20 {
+            app.width = width - step as f32 * 10.;
+            app.relayout();
+        }
+        r.check("drag previews preserve original PTY width", app.panes[&id].cols == cols);
+        app.sizing_window = false;
+        app.relayout();
+        r.check("release commits final PTY width", app.panes[&id].cols < cols);
+        app.width = width;
+        app.relayout();
+        app.run_cmd(Cmd::KeepRunning);
+        r.check(
+            "keeping live connections asks before hiding",
+            matches!(app.overlay, Overlay::Confirm { yes: Cmd::ConfirmKeepRunning, .. }),
+        );
+        app.overlay = Overlay::None;
     }
     // --- remembering tabs (restoreLayout)
     {
@@ -999,6 +1039,37 @@ pub fn run(out: &str) -> Result<String, String> {
         if let Some(extra) = ids.get(1) {
             app.close_pane(*extra);
         }
+        // Select only the disposable copies. A split created during the
+        // confirmation must invalidate the request rather than kill a new job.
+        let selected = app.tabs[n0].id;
+        let survivor = app.tabs[0].focus;
+        app.marked = app.tabs[n0..].iter().map(|t| t.id).collect();
+        app.run_cmd(Cmd::CloseSelected(selected));
+        let Overlay::Confirm { yes: stale, .. } = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            return Err("missing batch confirmation".into());
+        };
+        app.active = n0;
+        app.run_action(Action::SplitPane { direction: SplitDirection::Down, profile: None });
+        let count = app.panes.len();
+        app.run_cmd(stale);
+        r.check("batch close refuses a changed split", app.panes.len() == count && app.tabs.len() == n0 * 2);
+        app.active = 0;
+        app.marked = app.tabs[n0..].iter().map(|t| t.id).collect();
+        let retired = app.tabs[n0].focus;
+        app.run_cmd(Cmd::CloseSelected(selected));
+        if let Overlay::Confirm { yes, .. } = std::mem::replace(&mut app.overlay, Overlay::None) {
+            app.run_cmd(yes);
+        }
+        app.on_pane_exit(retired, u32::MAX);
+        r.check(
+            "late -1 after batch close leaves only original sessions",
+            app.tabs.len() == n0
+                && app.tabs[app.active].focus == survivor
+                && app.panes[&survivor].exited.is_none()
+                && !app.panes.contains_key(&retired)
+                && app.session().tabs.len() == n0,
+        );
+        app.toast = None;
         // put things back as they were for the checks below
         while app.tabs.len() > n0 {
             let last = app.tabs.len() - 1;
@@ -1619,7 +1690,21 @@ pub fn run(out: &str) -> Result<String, String> {
         for (width, height, anchor) in [(1100., 640., 70.), (1100., 640., 1080.), (360., 220., 50.)] {
             app.width = width;
             app.height = height;
-            for i in [0, 2, 4, 5, 6, 8] {
+            app.open_strip_menu(anchor, height - 20.);
+            let Overlay::Menu { items, .. } = &app.overlay else { return Err("missing tab bar menu".into()) };
+            let actions: Vec<_> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| match item.cmd {
+                    None | Some(Cmd::ProfilesMenu) => None,
+                    Some(_) => Some(i),
+                })
+                .collect();
+            r.check(
+                "tab bar exposes Recently Closed",
+                items.iter().any(|item| matches!(item.cmd, Some(Cmd::Recovery(crate::recovery::Action::Recent(false))))),
+            );
+            for i in actions {
                 hover(&mut app, anchor, height - 20.);
                 let row = app.menu_layout().unwrap().rows[i];
                 let (x, y) = (row.x + row.w / 2., row.y + row.h / 2.);
@@ -2530,6 +2615,25 @@ pub fn run_window() -> Result<String, String> {
             "a start meant for Windows' console handoff is not handed on",
             !crate::wnd::forward(&["-Embedding".to_string()]) && windows().len() == 4,
         );
+        // Exercise ordinary WM_CLOSE rather than the confirmed teardown shortcut.
+        with_app_of(newest, |a| {
+            a.run_action(Action::SplitPane { direction: SplitDirection::Down, profile: None });
+            a.settings.confirm_close_all_tabs = true;
+            a.settings.session_recovery = true;
+            a.settings.restore_layout = true;
+            a.recovery.off = true;
+        });
+        sendto(newest, WM_CLOSE, 0, 0);
+        r.check(
+            "without recovery the running panes still get a close warning",
+            with_app_of(newest, |a| matches!(a.overlay, Overlay::Confirm { yes: Cmd::CloseWindowNow, .. })) == Some(true),
+        );
+        with_app_of(newest, |a| {
+            a.overlay = Overlay::None;
+            a.recovery.off = false;
+        });
+        sendto(newest, WM_CLOSE, 0, 0);
+        r.check("ordinary close with recovery exits a split window without prompting", !windows().contains(&newest));
         for w in windows().into_iter().skip(1) {
             sendto(w, WM_CLOSE, 0, 1);
         }

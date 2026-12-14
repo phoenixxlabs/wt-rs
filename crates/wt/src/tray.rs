@@ -1,6 +1,6 @@
 //! `minimizeToTray`: minimising hides the window and leaves a notification-area icon.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{cell::RefCell, collections::HashSet};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::*;
@@ -8,10 +8,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 10;
 const TRAY_ID: u32 = 1;
-static SHOWN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static SHOWN: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+}
 
-pub fn is_shown() -> bool {
-    SHOWN.load(Ordering::SeqCst)
+pub fn is_shown(hwnd: HWND) -> bool {
+    SHOWN.with(|icons| icons.borrow().contains(&(hwnd.0 as isize)))
 }
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -34,12 +36,14 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 pub fn add(hwnd: HWND) -> bool {
     let nid = data(hwnd);
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-    SHOWN.store(ok, Ordering::SeqCst);
+    if ok {
+        SHOWN.with(|icons| icons.borrow_mut().insert(hwnd.0 as isize));
+    }
     ok
 }
 
 pub fn remove(hwnd: HWND) {
-    if SHOWN.swap(false, Ordering::SeqCst) {
+    if SHOWN.with(|icons| icons.borrow_mut().remove(&(hwnd.0 as isize))) {
         let nid = data(hwnd);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);

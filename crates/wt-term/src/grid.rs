@@ -215,12 +215,60 @@ impl Line {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Grid {
+    #[serde(deserialize_with = "read_lines")]
     lines: VecDeque<Line>,
     pub rows: usize,
     pub cols: usize,
     pub max_scrollback: usize,
     /// Number of rows ever dropped from the front; gives rows a stable id: `base + index`.
     pub base: u64,
+}
+
+// Serde serialises Arc values by value. Reconnect equal rows while reading,
+// before a large history allocates a separate copy of every template.
+fn read_lines<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<VecDeque<Line>, D::Error> {
+    struct Lines;
+    impl<'de> serde::de::Visitor<'de> for Lines {
+        type Value = VecDeque<Line>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("terminal rows")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut rows = VecDeque::new();
+            let mut blank: Option<Arc<Row>> = None;
+            while let Some(mut row) = input.next_element::<Line>()? {
+                match &mut row {
+                    Line::Blank(current) => {
+                        if let Some(prev) = blank.as_ref().filter(|p| p.wrapped == current.wrapped && p.cells == current.cells) {
+                            *current = prev.clone();
+                        } else {
+                            blank = Some(current.clone());
+                        }
+                    }
+                    Line::Shared { base, .. } => {
+                        for previous in rows.iter().rev().take(8) {
+                            if let Line::Shared { base: other, .. } = previous {
+                                if base.text == other.text && base.extras == other.extras {
+                                    *base = other.clone();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Line::Packed { extras: Some(extra), .. } => {
+                        if let Some(prev) = rows.iter().rev().take(8).filter_map(Line::extras).find(|p| p.as_ref() == extra.as_ref()) {
+                            *extra = prev.clone();
+                        }
+                    }
+                    _ => {}
+                }
+                rows.push_back(row);
+            }
+            rows.shrink_to_fit();
+            Ok(rows)
+        }
+    }
+    deserializer.deserialize_seq(Lines)
 }
 
 // Avoid doubling a nearly full deque for the final few rows of history.
@@ -353,10 +401,24 @@ impl Grid {
         }
         let t = self.screen_top();
         for _ in 0..n {
-            self.lines.remove(t + top);
-            self.lines.insert(t + bottom, Line::Full(Box::new(Row::blank_with(self.cols, blank.style))));
+            let next = self.recycled_blank(t + top, blank.style);
+            self.lines.insert(t + bottom, next);
         }
         0
+    }
+
+    // A scrolling region or a shell host without history immediately reuses
+    // the outgoing row. Never mutate a shared blank.
+    fn recycled_blank(&mut self, index: usize, style: Style) -> Line {
+        match self.lines.remove(index).unwrap() {
+            Line::Full(mut row) => {
+                row.cells.fill(Cell::blank(style));
+                row.wrapped = false;
+                Line::Full(row)
+            }
+            Line::Blank(row) if style == Style::default() => Line::Blank(row),
+            _ => Line::Full(Box::new(Row::blank_with(self.cols, style))),
+        }
     }
 
     pub fn scroll_down(&mut self, top: usize, bottom: usize, n: usize, blank: Cell) {
@@ -364,8 +426,8 @@ impl Grid {
         let n = n.min(height);
         let t = self.screen_top();
         for _ in 0..n {
-            self.lines.remove(t + bottom);
-            self.lines.insert(t + top, Line::Full(Box::new(Row::blank_with(self.cols, blank.style))));
+            let next = self.recycled_blank(t + bottom, blank.style);
+            self.lines.insert(t + top, next);
         }
     }
 
@@ -439,6 +501,16 @@ impl Grid {
     /// Resize with text reflow (primary screen).
     /// `cursor` is (x, y, pending_wrap) in screen coordinates; returns the new one.
     pub fn resize_reflow(&mut self, rows: usize, cols: usize, cursor: (usize, usize, bool)) -> (usize, usize, bool) {
+        self.resize_anchored(rows, cols, cursor, &mut None)
+    }
+
+    pub(crate) fn resize_anchored(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        cursor: (usize, usize, bool),
+        anchor: &mut Option<u64>,
+    ) -> (usize, usize, bool) {
         let (cx, cy, pending) = cursor;
         let old_top = self.screen_top();
         let cursor_abs = (old_top + cy).min(self.lines.len() - 1);
@@ -456,9 +528,12 @@ impl Grid {
                 rows,
                 limit: rows.saturating_add(self.max_scrollback),
                 cursor: None,
+                anchor_row: anchor.map(|id| id.saturating_sub(self.base) as usize),
+                mapped: None,
                 base: self.base,
             };
             reflow_lines(&mut self.lines, self.cols, cols, cursor_abs, cx, pending, &mut output);
+            *anchor = output.mapped;
             self.lines = output.lines;
             self.base = output.base;
             let ncur = output.cursor.unwrap_or_default();
@@ -505,6 +580,8 @@ struct Reflow {
     rows: usize,
     limit: usize,
     cursor: Option<(usize, usize, bool)>,
+    anchor_row: Option<usize>,
+    mapped: Option<u64>,
     base: u64,
 }
 
@@ -524,6 +601,11 @@ fn reflow_lines(
     let total = old.len();
     for (j, line) in old.drain(..).enumerate() {
         let row = line.read(old_cols);
+        // The top visible row may be in the middle of a wrapped paragraph.
+        // Map its first cell before the bounded queue evicts older output.
+        if out.anchor_row == Some(j) {
+            out.mapped = Some(out.base + (out.lines.len() + (col + blanks) / cols) as u64);
+        }
         // Delay only blank counts, rather than collecting a potentially
         // multi-megabyte wrapped logical line into a second cell vector.
         let mut place = |cell: Cell, at_cursor: bool| {
@@ -549,7 +631,8 @@ fn reflow_lines(
         };
         for (x, cell) in row.cells.iter().enumerate() {
             if j == cursor_abs && x == cursor_x {
-                cursor_in_blanks = Some(blanks + usize::from(pending));
+                // The second half of a wide character was already placed.
+                cursor_in_blanks = Some(blanks + usize::from(pending && !cell.style.attrs.has(Attrs::SPACER)));
             }
             if cell.style.attrs.has(Attrs::SPACER | Attrs::WRAP_PAD) {
                 continue;

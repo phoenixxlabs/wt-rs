@@ -16,6 +16,7 @@ macro_rules! eout {
 
 mod app;
 mod bar;
+mod claude;
 mod clipboard;
 mod defterm;
 mod events;
@@ -66,7 +67,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args = args.as_slice();
     if args == ["--resume-live-v1"] {
-        std::process::exit(live::resume().unwrap_or(1))
+        std::process::exit(live::resume(None).unwrap_or(1))
+    }
+    if args.len() == 2 && args[0] == "--resume-existing-host" {
+        let Ok(pid) = args[1].parse() else { std::process::exit(1) };
+        std::process::exit(live::resume(Some(pid)).unwrap_or(1))
     }
     let has = |flag: &str| terminal_options(args).any(|(key, _)| key == flag);
 
@@ -218,7 +223,9 @@ fn main() {
         return;
     }
 
-    if let Some(i) = args.iter().position(|a| a == "--restore").filter(|_| has("--restore")) {
+    if let Some(i) =
+        args.iter().position(|a| a == "--restore" || a == "--restore-here").filter(|_| has("--restore") || has("--restore-here"))
+    {
         if i != 0 || args.len() > 2 || args.get(1).is_some_and(|s| s.starts_with("--")) {
             eout!("Usage: wt.exe --restore [session]");
             std::process::exit(2)

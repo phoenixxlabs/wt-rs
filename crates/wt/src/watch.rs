@@ -32,6 +32,17 @@ impl Drop for Watch {
 }
 
 impl Watch {
+    pub fn claude(hwnd: HWND) -> io::Result<Self> {
+        let dir = crate::claude::directory().filter(|p| p.is_dir()).ok_or(io::ErrorKind::NotFound)?;
+        let guard = Self(Arc::new(event()?));
+        let stop = guard.0.clone();
+        let id = hwnd.0 as isize;
+        std::thread::Builder::new().name("Claude session notifications".into()).spawn(move || {
+            let _ = observe(&dir.join("*"), &stop, || crate::wnd::post_event(id, crate::wnd::SESSION_CHANGED));
+        })?;
+        Ok(guard)
+    }
+
     pub fn start(hwnd: HWND) -> io::Result<Self> {
         let id = hwnd.0 as isize;
         let guard = Self(Arc::new(event()?));
@@ -87,7 +98,7 @@ fn observe(path: &std::path::Path, stop: &OwnedHandle, mut notify: impl FnMut())
             GetOverlappedResult(file, &ov, &mut n, true)?;
         }
         // A zero-length result means the kernel notification buffer overflowed.
-        if n == 0 || settings_changed(&buf, n as usize) {
+        if path.ends_with("*") || n == 0 || settings_changed(&buf, n as usize) {
             notify();
         }
     }

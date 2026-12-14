@@ -71,6 +71,8 @@ pub enum Cmd {
     SetScheme(String),
     ReloadSettings,
     CloseWindowNow,
+    KeepRunning,
+    ConfirmKeepRunning,
     Recovery(crate::recovery::Action),
     ConfirmRecovery(String, crate::recovery::Action),
     CloseTabAt(usize),
@@ -80,7 +82,9 @@ pub enum Cmd {
     /// Look at what Windows Terminal has and ask before bringing it over.
     MigrateAsk,
     MigrateNow,
-    CloseOthersExcept(usize),
+    CloseOthersExcept(u32),
+    CloseSelected(u32),
+    CloseBatch(Vec<(u32, Vec<PaneId>)>),
     RenameTabAt(usize),
     Group(u32, GroupAction),
     ResetTitle(u32),
@@ -235,6 +239,7 @@ pub struct App {
     pub rects: Vec<(PaneId, Rect)>,
     pub dividers: Vec<Divider>,
     pub rail_drag: Option<crate::bar::RailDrag>,
+    pub sizing_window: bool,
     pub drag_divider: Option<Divider>,
     pub drag_tab: Option<TabDrag>,
     /// Set while a tab is dragged far enough off the strip: the window procedure lifts it out.
@@ -253,6 +258,7 @@ pub struct App {
     last_scan: Instant,
     announce_scan: bool,
     pub watch: Option<crate::watch::Watch>,
+    pub claude_watch: Option<crate::watch::Watch>,
     pub settings_mtime: Option<SystemTime>,
     pub settings_ui: crate::settings_page::SettingsUi,
     /// Test hook: write the first handed-off session's screen here when it ends, then quit.
@@ -331,6 +337,7 @@ impl App {
             rects: Vec::new(),
             dividers: Vec::new(),
             rail_drag: None,
+            sizing_window: false,
             drag_divider: None,
             marked: Default::default(),
             folded: Default::default(),
@@ -349,6 +356,7 @@ impl App {
             last_scan: Instant::now(),
             announce_scan: false,
             watch: None,
+            claude_watch: None,
             settings_mtime: mtime,
             settings_ui: Default::default(),
             handoff_dump: None,
@@ -682,7 +690,12 @@ impl App {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.rect = r;
                 let (rows, cols) = crate::geom::grid_size((r.w, r.h), pad, (cw, ch));
-                p.resize(rows, cols);
+                // Preview the frame while the pointer moves. Feeding every
+                // intermediate grid to a TUI interleaves redraws at old widths
+                // with reflow at new ones, especially through a live host.
+                if !self.sizing_window && self.drag_divider.is_none() && self.rail_drag.is_none() {
+                    p.resize(rows, cols);
+                }
             }
         }
         self.invalidate();
@@ -738,7 +751,7 @@ impl App {
     ) -> Result<PaneId, String> {
         let eff = self.effective_for(profile);
         let id = crate::pane::next_id();
-        let pane = Pane::spawn(id, &eff, cwd, override_cmd, size.0, size.1, self.pane_notify())?;
+        let pane = Pane::spawn(id, &eff, cwd, override_cmd, size.0, size.1, self.pane_notify(), None)?;
         self.panes.insert(id, pane);
         Ok(id)
     }
@@ -1045,6 +1058,30 @@ impl App {
         self.invalidate();
     }
 
+    /// Capture only the panes being closed. Never hold a PTY in history.
+    fn closed_layout(&self, include: impl Fn(&Tab) -> bool, single: Option<PaneId>) -> Option<crate::session::Session> {
+        if self.recovery.off || !self.settings.session_recovery || crate::wnd::TEST_MODE.get() {
+            return None;
+        }
+        let mut s = crate::session::Session::default();
+        for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| t.kind == TabKind::Terminal && include(t)) {
+            if i == self.active {
+                s.active = s.tabs.len();
+            }
+            let mut tab = t.clone();
+            if let Some(id) = single {
+                tab.root = Node::Leaf(id);
+                tab.focus = id;
+            }
+            s.tabs.push(self.session_tab(&tab, &Pane::recovery_dir));
+        }
+        if s.tabs.is_empty() {
+            return None;
+        }
+        crate::claude::capture(&mut s);
+        Some(s)
+    }
+
     pub fn close_pane(&mut self, id: PaneId) {
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(id)) else {
             self.panes.remove(&id);
@@ -1053,7 +1090,10 @@ impl App {
         if self.panes.len() == 1 && !crate::wnd::TEST_MODE.with(|t| t.get()) {
             self.checkpoint(false);
         }
-        self.panes.remove(&id); // drops the PTY, killing the process
+        let closed =
+            if self.tabs.len() > 1 || self.panes.len() > 1 { self.closed_layout(|t| t.id == self.tabs[ti].id, Some(id)) } else { None };
+        self.panes.remove(&id); // disconnect the console before writing history
+        self.remember_closed(closed);
         let tab = self.tabs.remove(ti);
         match tab.root.clone().remove(id) {
             None => {
@@ -1080,6 +1120,59 @@ impl App {
         self.update_window_title();
     }
 
+    // Capture stable tab and pane IDs. A confirmation must never target a new
+    // shell that took an old slot while the prompt was open.
+    fn ask_close_batch(&mut self, ids: &[u32]) {
+        let targets: Vec<_> =
+            self.tabs.iter().enumerate().filter(|(_, t)| ids.contains(&t.id)).map(|(i, t)| (t.id, self.tab_panes(i))).collect();
+        if targets.is_empty() || targets.len() != ids.len() || targets.len() == self.tabs.len() {
+            return;
+        }
+        self.overlay = Overlay::Confirm {
+            message: if targets.len() == 1 {
+                "Close this tab and all its panes?".into()
+            } else {
+                format!("Close {} tabs and all their panes?", targets.len())
+            },
+            yes: Cmd::CloseBatch(targets),
+        };
+        self.invalidate();
+    }
+
+    fn close_batch(&mut self, targets: &[(u32, Vec<PaneId>)]) {
+        let closing = |t: &Tab| targets.iter().any(|(id, _)| *id == t.id);
+        if targets.is_empty()
+            || targets.len() >= self.tabs.len()
+            || targets.iter().any(|(id, panes)| self.tabs.iter().position(|t| t.id == *id).is_none_or(|i| self.tab_panes(i) != *panes))
+        {
+            self.toast("Tabs changed. Please select them again.");
+            return;
+        }
+        let closed = self.closed_layout(closing, None);
+        let old_active = self.active;
+        let old_tabs = std::mem::take(&mut self.tabs);
+        self.active = old_tabs[..old_active].iter().filter(|t| !closing(t)).count();
+        self.tabs = old_tabs.iter().filter(|t| !closing(t)).cloned().collect();
+        self.active = self.active.min(self.tabs.len() - 1);
+        // Persist survivors before releasing any PTYs. On failure both the
+        // layout and every running process are still available for a retry.
+        if !self.checkpoint(false) {
+            self.tabs = old_tabs;
+            self.active = old_active;
+            self.toast("Could not save the remaining layout. No tabs were closed.");
+            return;
+        }
+        for (id, panes) in targets {
+            self.marked.remove(id);
+            for pane in panes {
+                self.panes.remove(pane);
+            }
+        }
+        self.remember_closed(closed);
+        self.relayout();
+        self.update_window_title();
+    }
+
     pub fn close_tab(&mut self, ti: usize) {
         if ti >= self.tabs.len() {
             return;
@@ -1091,9 +1184,11 @@ impl App {
             self.request_close_window();
             return;
         }
+        let closed = self.closed_layout(|t| t.id == self.tabs[ti].id, None);
         for id in ids {
             self.panes.remove(&id);
         }
+        self.remember_closed(closed);
         self.marked.remove(&self.tabs.remove(ti).id);
         if self.active > ti || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
@@ -1382,31 +1477,33 @@ impl App {
 
     /// What to remember about the open tabs (see `session`).
     pub fn session(&self) -> crate::session::Session {
-        self.session_with_dirs(&Pane::recovery_dir)
+        let mut snapshot = self.session_with_dirs(&Pane::recovery_dir);
+        crate::claude::capture(&mut snapshot);
+        snapshot
     }
 
     pub(crate) fn session_with_dirs(&self, dir: &impl Fn(&Pane) -> Option<String>) -> crate::session::Session {
-        let tabs = self
-            .tabs
-            .iter()
-            .filter(|t| t.kind == TabKind::Terminal)
-            .map(|t| {
-                let pane = self.panes.get(&t.focus);
-                let mut leaves = Vec::new();
-                t.root.leaves(&mut leaves);
-                crate::session::SessionTab {
-                    profile: pane.map(|p| p.eff.profile.guid.clone()).unwrap_or_default(),
-                    cwd: pane.and_then(dir),
-                    title: t.custom_title.clone(),
-                    group: t.group.clone(),
-                    color: t.color.map(|c| c.to_hex()),
-                    layout: if leaves.len() > 1 { Some(self.session_node(&t.root, dir)) } else { None },
-                    focus: leaves.iter().position(|l| *l == t.focus).unwrap_or(0),
-                }
-            })
-            .collect();
+        let tabs = self.tabs.iter().filter(|t| t.kind == TabKind::Terminal).map(|t| self.session_tab(t, dir)).collect();
         let active = self.tabs.iter().take(self.active).filter(|t| t.kind == TabKind::Terminal).count();
         crate::session::Session { tabs, active }
+    }
+
+    fn session_tab(&self, t: &Tab, dir: &impl Fn(&Pane) -> Option<String>) -> crate::session::SessionTab {
+        let pane = self.panes.get(&t.focus);
+        let mut leaves = Vec::new();
+        t.root.leaves(&mut leaves);
+        crate::session::SessionTab {
+            claude: Vec::new(),
+            roots: leaves.iter().map(|id| self.panes.get(id).filter(|p| p.exited.is_none()).map_or(0, |p| p.shell_pid)).collect(),
+            profile: pane.map(|p| p.eff.profile.guid.clone()).unwrap_or_default(),
+            cwd: pane.and_then(dir),
+            title: t.custom_title.clone(),
+            group: t.group.clone(),
+            folded: t.group.as_ref().is_some_and(|g| self.folded.contains(g)),
+            color: t.color.map(|c| c.to_hex()),
+            layout: if leaves.len() > 1 { Some(self.session_node(&t.root, dir)) } else { None },
+            focus: leaves.iter().position(|l| *l == t.focus).unwrap_or(0),
+        }
     }
 
     fn session_node(&self, n: &Node, dir: &impl Fn(&Pane) -> Option<String>) -> crate::session::SessionNode {
@@ -1425,20 +1522,64 @@ impl App {
         }
     }
 
+    fn approve_restore(&self, profile: &Profile) -> bool {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if !crate::session::needs_consent(&crate::pane::expand_env(&profile.commandline)) {
+            return true;
+        }
+        if crate::wnd::TEST_MODE.get() {
+            return false;
+        }
+        let text = format!("Start the saved profile \"{}\"?\n\nThis can run a custom command or connect to a remote system over SSH. Choose No to open a local shell instead.", profile.name);
+        // WM_COPYDATA is synchronous. A long decision must not make a
+        // forwarding launcher time out and attempt the same restore again.
+        unsafe {
+            if InSendMessage().as_bool() {
+                let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1));
+            }
+            MessageBoxW(Some(self.hwnd), &HSTRING::from(text), w!("Restore session"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES
+        }
+    }
+
+    fn local_restore_pane(&mut self, cwd: Option<String>, size: (usize, usize)) -> Option<PaneId> {
+        let profile = Profile {
+            name: "Command Prompt".into(),
+            guid: wt_config::profiles::guid_for("Command Prompt"),
+            commandline: r#""%SystemRoot%\System32\cmd.exe" /d"#.into(),
+            ..Default::default()
+        };
+        self.spawn_pane(&profile, cwd, None, size).ok()
+    }
+
     /// Start the panes of a remembered layout (panes that cannot start are dropped).
-    fn restore_node(&mut self, n: &crate::session::SessionNode, size: (usize, usize)) -> Option<Node> {
+    fn restore_node<'a>(
+        &mut self,
+        n: &crate::session::SessionNode,
+        size: (usize, usize),
+        resumes: &mut impl Iterator<Item = Result<Option<&'a crate::claude::Resume>, ()>>,
+    ) -> Option<Node> {
         use crate::session::SessionNode;
         match n {
             SessionNode::Leaf { profile, cwd } => {
                 let prof = self.resolve_profile(if profile.is_empty() { None } else { Some(profile.as_str()) });
                 let cwd = cwd.clone().filter(|c| crate::recovery::local_dir(c) && std::path::Path::new(c).is_dir());
-                self.spawn_pane(&prof, cwd, None, size).ok().map(Node::Leaf)
+                let resume = resumes.next()?.ok()?;
+                let cmd = resume.and_then(|r| r.command());
+                if resume.is_some() && cmd.is_none() {
+                    self.toast("Claude or its project is unavailable. Opened the shell profile instead.");
+                }
+                if cmd.is_none() && !self.approve_restore(&prof) {
+                    return self.local_restore_pane(cwd, size).map(Node::Leaf);
+                }
+                let cwd = cmd.as_ref().and_then(|_| resume.map(|r| r.cwd.clone())).or(cwd);
+                self.spawn_pane(&prof, cwd, cmd.as_deref(), size).ok().map(Node::Leaf)
             }
             SessionNode::Split { axis, ratio, a, b } => {
                 let horizontal = axis != "v";
                 let child = if horizontal { (size.0, (size.1 / 2).max(10)) } else { ((size.0 / 2).max(4), size.1) };
-                let na = self.restore_node(a, child);
-                let nb = self.restore_node(b, child);
+                let na = self.restore_node(a, child, resumes);
+                let nb = self.restore_node(b, child, resumes);
                 match (na, nb) {
                     (Some(x), Some(y)) => Some(Node::Split {
                         axis: if horizontal { Axis::Horizontal } else { Axis::Vertical },
@@ -1455,13 +1596,32 @@ impl App {
     /// Open the remembered tabs. Returns false if none could be started.
     pub fn restore_session(&mut self, s: &crate::session::Session) -> bool {
         let before = self.tabs.len();
-        for st in &s.tabs {
+        let mut already_open = false;
+        let mut seen = if s.tabs.iter().any(|t| !t.claude.is_empty()) { crate::claude::Resume::running_ids() } else { Default::default() };
+        let mut active = before;
+        for (i, st) in s.tabs.iter().enumerate() {
+            if i == s.active {
+                active = self.tabs.len();
+            }
             let n = self.tabs.len();
-            let profile = if st.profile.is_empty() { None } else { Some(st.profile.as_str()) };
-            // a directory that has since been deleted must not stop the tab from opening
-            let cwd = st.cwd.clone().filter(|c| crate::recovery::local_dir(c) && std::path::Path::new(c).is_dir());
             let size = self.initial_size();
-            let root = st.layout.as_ref().and_then(|l| self.restore_node(l, size));
+            let mut launch = (0..).map(|leaf| {
+                let resume = st.claude.iter().find(|r| r.leaf == leaf);
+                if resume.is_some_and(|r| !seen.insert(r.id.clone())) {
+                    already_open = true;
+                    Err(())
+                } else {
+                    Ok(resume)
+                }
+            });
+            let single;
+            let layout = if let Some(root) = &st.layout {
+                root
+            } else {
+                single = crate::session::SessionNode::Leaf { profile: st.profile.clone(), cwd: st.cwd.clone() };
+                &single
+            };
+            let root = self.restore_node(layout, size, &mut launch);
             match root {
                 Some(root) => {
                     let mut leaves = Vec::new();
@@ -1482,7 +1642,7 @@ impl App {
                     self.next_tab += 1;
                     self.tabs.push(tab);
                 }
-                None => self.new_tab(profile, cwd, None),
+                None => continue,
             }
             if self.tabs.len() > n {
                 let t = self.tabs.last_mut().unwrap();
@@ -1491,14 +1651,22 @@ impl App {
                 t.color = st.color.as_deref().and_then(wt_term::Rgb::from_hex);
             }
         }
+        if already_open {
+            self.toast("Claude session already open. Skipped duplicate panes.");
+        }
         if self.tabs.len() > before {
-            self.active = (before + s.active).min(self.tabs.len() - 1);
+            // Restore collapsed groups on startup without folding unrelated tabs
+            // when a named save is appended to a live window.
+            if before == 0 {
+                self.folded.extend(s.tabs.iter().filter(|t| t.folded).filter_map(|t| t.group.clone()));
+            }
+            self.active = active.min(self.tabs.len() - 1);
             self.pack_groups();
             self.relayout();
             self.update_window_title();
             true
         } else {
-            false
+            already_open && before > 0
         }
     }
 
@@ -1576,6 +1744,17 @@ impl App {
                 let msg = crate::defterm::toggle();
                 self.toast(&msg);
             }
+            Cmd::KeepRunning => {
+                self.overlay = Overlay::Confirm {
+                    message: "Keep all jobs and connections, including SSH, running in the tray?".into(),
+                    yes: Cmd::ConfirmKeepRunning,
+                };
+                self.invalidate();
+            }
+            Cmd::ConfirmKeepRunning => {
+                self.checkpoint(false);
+                crate::tray::minimize(self.hwnd);
+            }
             Cmd::CloseWindowNow => {
                 self.quit = true;
                 self.request_close_window();
@@ -1613,19 +1792,16 @@ impl App {
                 }
             }
             Cmd::CloseOthersExcept(keep) => {
-                let ids: Vec<PaneId> = (0..self.tabs.len()).filter(|i| *i != keep).flat_map(|i| self.tab_panes(i)).collect();
-                for id in ids {
-                    self.panes.remove(&id);
-                }
-                if keep < self.tabs.len() {
-                    let t = self.tabs.remove(keep);
-                    self.tabs = vec![t];
-                    self.marked.clear();
-                    self.active = 0;
-                }
-                self.relayout();
-                self.update_window_title();
+                let ids: Vec<_> = self.tabs.iter().map(|t| t.id).filter(|id| *id != keep).collect();
+                self.ask_close_batch(&ids);
             }
+            Cmd::CloseSelected(id) => {
+                let ids = self.selected_ids(id);
+                if ids.len() > 1 {
+                    self.ask_close_batch(&ids);
+                }
+            }
+            Cmd::CloseBatch(targets) => self.close_batch(&targets),
             Cmd::ChoosePosition(id, whole) => self.choose_position(id, whole),
             Cmd::PlaceBefore(id, whole, before) => {
                 let at = match before {
@@ -1711,7 +1887,9 @@ impl App {
                 }
             }
             CloseOtherTabs => {
-                self.overlay = Overlay::Confirm { message: "Close all other tabs?".into(), yes: Cmd::CloseOthersExcept(self.active) };
+                if let Some(tab) = self.tabs.get(self.active) {
+                    self.run_cmd(Cmd::CloseOthersExcept(tab.id));
+                }
                 self.invalidate();
             }
             NextTab => {
@@ -2022,6 +2200,7 @@ impl App {
         items.push(a("Reset font size", ResetZoom));
         items.push(a("Open settings file", OpenSettings));
         items.push(a("Settings", SettingsMenu));
+        items.push(("Recently Closed".into(), Cmd::Recovery(crate::recovery::Action::Recent(false))));
         items.push(("Sessions: restore, save or manage".into(), Cmd::Recovery(crate::recovery::Action::Menu)));
         items.push(("Save session".into(), Cmd::Recovery(crate::recovery::Action::Save)));
         items.push(("Resume last closed window".into(), Cmd::Recovery(crate::recovery::Action::Restore(String::new()))));
@@ -2115,6 +2294,7 @@ impl App {
                 .hint(self.shortcut_for(&Action::CommandPalette)),
         );
         items.push(MenuItem::new("Detect installed shells", MenuIcon::Glyph("\u{E72C}"), Cmd::DetectShells));
+        items.push(MenuItem::new("Recently Closed", MenuIcon::Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Recent(false))));
         items.push(MenuItem::new("Saved sessions", MenuIcon::Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Menu)));
         items.push(MenuItem::new("Check for updates", MenuIcon::Glyph("\u{E895}"), Cmd::CheckUpdates));
         items.push(MenuItem::new("About", MenuIcon::Glyph("\u{E946}"), Cmd::About));
@@ -2146,8 +2326,10 @@ impl App {
             MenuItem::separator(),
             MenuItem::new("Session groups", Glyph("\u{E8B7}"), Cmd::GroupsMenu).hint("\u{203A}"),
             action("Tab position", "\u{E8A1}", Action::TabPosition),
+            MenuItem::new("Recently Closed", Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Recent(false))).hint("\u{203A}"),
             MenuItem::new("Saved sessions", Glyph("\u{E81C}"), Cmd::Recovery(crate::recovery::Action::Menu)).hint("\u{203A}"),
             MenuItem::separator(),
+            MenuItem::new("Keep sessions running in tray", Glyph("\u{E74B}"), Cmd::KeepRunning),
             action("Settings", "\u{E713}", Action::SettingsMenu),
         ];
         self.open_menu(items, Rect::new(x, y, 0., 0.));
@@ -2181,8 +2363,11 @@ impl App {
         }
         add("Tab position", "\u{E8A1}", Cmd::Act(Action::TabPosition), &self.shortcut_for(&Action::TabPosition));
         add("Close tab", "\u{E711}", Cmd::CloseTabAt(ti), "");
+        if self.marked.len() > 1 && self.marked.len() < self.tabs.len() && self.marked.contains(&id) {
+            add("Close selected tabs", "\u{E711}", Cmd::CloseSelected(id), "");
+        }
         if self.tabs.len() > 1 {
-            add("Close other tabs", "\u{E8BB}", Cmd::CloseOthersExcept(ti), "");
+            add("Close other tabs", "\u{E8BB}", Cmd::CloseOthersExcept(id), "");
         }
         self.overlay = Overlay::Menu { profiles: None, tab: Some(id), items, sel: 0, anchor };
         self.invalidate();
@@ -2315,7 +2500,60 @@ impl App {
         }
     }
 
+    /// Only retire the old pane after the new process has started. A fresh ID
+    /// keeps delayed exit notifications from targeting the replacement.
+    pub fn restart_exited(&mut self, id: PaneId) -> bool {
+        let Some(old) = self.panes.get(&id).filter(|p| p.exited.is_some()) else { return false };
+        let cwd = old
+            .term
+            .lock()
+            .unwrap()
+            .cwd
+            .clone()
+            .filter(|d| crate::recovery::local_dir(d) && std::path::Path::new(d).is_dir())
+            .or_else(|| old.launch_dir.clone());
+        let next = crate::pane::next_id();
+        // A migrated pane can carry a one-off resume command. Restart only
+        // the current profile, never a stale command from the old window.
+        let Some(profile) = self.settings.profile(&old.eff.profile.guid) else {
+            self.toast("This profile no longer exists. Open a new tab to choose another.");
+            return false;
+        };
+        if !self.approve_restore(profile) {
+            return false;
+        }
+        let eff = self.settings.effective(profile);
+        let result = Pane::spawn(next, &eff, cwd, None, old.rows, old.cols, self.pane_notify(), Some(old));
+        let pane = match result {
+            Ok(pane) => pane,
+            Err(e) => {
+                self.toast(&format!("Could not restart profile: {e}"));
+                return false;
+            }
+        };
+        for tab in &mut self.tabs {
+            tab.root.swap(id, next);
+            if tab.focus == id {
+                tab.focus = next;
+            }
+            if tab.zoomed == Some(id) {
+                tab.zoomed = Some(next);
+            }
+        }
+        self.panes.insert(next, pane);
+        self.panes.remove(&id);
+        self.relayout();
+        self.update_window_title();
+        self.checkpoint(false);
+        self.invalidate();
+        true
+    }
+
     pub fn on_pane_exit(&mut self, id: PaneId, code: u32) {
+        // A late or repeated exit can arrive after a close, move or restart.
+        if self.panes.get(&id).is_none_or(|p| p.exited.is_some()) {
+            return;
+        }
         if let Some(path) = self.handoff_dump.clone() {
             if let Some(p) = self.panes.get(&id) {
                 let t = p.term.lock().unwrap();
@@ -2341,7 +2579,7 @@ impl App {
             self.close_pane(id);
         } else if let Some(p) = self.panes.get_mut(&id) {
             p.exited = Some(code);
-            let msg = format!("\r\n\x1b[2m[process exited with code {code} — press any key to close this pane]\x1b[0m\r\n");
+            let msg = format!("\r\n\x1b[2m[process exited with code {code} — Enter to restart profile, Esc to close]\x1b[0m\r\n");
             p.term.lock().unwrap().advance(msg.as_bytes());
             self.invalidate();
         }

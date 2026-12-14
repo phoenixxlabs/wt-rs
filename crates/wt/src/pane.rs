@@ -102,6 +102,7 @@ pub struct Pane {
     pub rows: usize,
     #[allow(dead_code)]
     pub session_guid: String,
+    pub shell_pid: u32,
     pub launch_dir: Option<String>,
     pub notify: Arc<Notify>,
 }
@@ -115,7 +116,7 @@ pub fn cursor_from_config(c: CursorStyle) -> CursorShape {
     }
 }
 
-fn expand_env(s: &str) -> String {
+pub(crate) fn expand_env(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find('%') {
@@ -169,6 +170,7 @@ impl Pane {
         rows: usize,
         cols: usize,
         notify: Arc<Notify>,
+        previous: Option<&Pane>,
     ) -> Result<Pane, String> {
         let theme = theme_from_scheme(&eff.scheme);
         let mut term = Terminal::new(rows, cols, eff.history_size, theme);
@@ -176,6 +178,9 @@ impl Pane {
         let term = Arc::new(Mutex::new(term));
         let writer_slot: Arc<Mutex<Option<PtyWriter>>> = Arc::new(Mutex::new(None));
 
+        if let Some(old) = previous {
+            term.lock().unwrap().inherit_history(&old.term.lock().unwrap());
+        }
         let p = &eff.profile;
         let mut cmdline = if override_cmd.is_none() && p.commandline == wt_config::profiles::AZURE_EXE {
             let helper = wt_config::profiles::azure_helper().ok_or("Install wt-azure.exe next to wt.exe and reopen the terminal")?;
@@ -264,6 +269,7 @@ impl Pane {
         Ok(Pane {
             id,
             term,
+            shell_pid: pty.pid,
             connection: crate::live::Connection::Local(pty),
             eff: eff.clone(),
             exited: None,
@@ -338,6 +344,7 @@ impl Pane {
         Ok(Pane {
             id,
             term,
+            shell_pid: pty.pid,
             connection: crate::live::Connection::Local(pty),
             eff: eff.clone(),
             exited: None,

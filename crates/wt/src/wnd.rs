@@ -88,6 +88,7 @@ fn current() -> HWND {
 pub struct Cli {
     pub profile: Option<String>,
     pub restore: Option<String>,
+    pub forwarded_launch: bool,
     pub dir: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -108,7 +109,7 @@ impl Cli {
         while i < args.len() {
             match args[i].as_str() {
                 "-Embedding" | "/Embedding" | "--embedding" => cli.embedding = true,
-                "--restore" => {
+                "--restore" | "--restore-here" => {
                     cli.restore = Some(args.get(i + 1).cloned().unwrap_or_default());
                     break;
                 }
@@ -228,6 +229,7 @@ pub(crate) const WATCH_FAILED: u32 = WM_APP + 141;
 pub(crate) const WORK_DONE: u32 = WM_APP + 142;
 pub(crate) const SHELLS_READY: u32 = WM_APP + 143;
 const INSTALLED: u32 = WM_APP + 144;
+pub(crate) const SESSION_CHANGED: u32 = WM_APP + 145;
 pub(crate) fn post_event(hwnd: isize, msg: u32) {
     unsafe {
         let _ = PostMessageW(Some(h(hwnd)), msg, WPARAM(0), LPARAM(0));
@@ -656,12 +658,25 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let from_dir = parts.next().unwrap_or_default();
             let args: Vec<String> = parts.collect();
             let mut cli = Cli::parse(&args);
+            cli.forwarded_launch = args.is_empty();
             if cli.embedding || cli.dump.is_some() {
                 return LRESULT(0);
             }
             if let Some(d) = &cli.dir {
                 if d != "~" && std::path::Path::new(d).is_relative() && !from_dir.is_empty() {
                     cli.dir = Some(std::path::Path::new(&from_dir).join(d).display().to_string());
+                }
+            }
+            if args.is_empty() {
+                if let Some(h) = windows().into_iter().rev().find(|h| crate::tray::is_shown(*h) && !IsWindowVisible(*h).as_bool()) {
+                    crate::tray::restore(h);
+                    return LRESULT(1);
+                }
+            }
+            if args.first().is_some_and(|a| a == "--restore-here") {
+                if let (Some(id), [h]) = (cli.restore.as_deref(), windows().as_slice()) {
+                    let _ = with_app_of(*h, |a| a.recover(id));
+                    return LRESULT(1);
                 }
             }
             let place = windows().last().and_then(|w| beside(*w));
@@ -1254,10 +1269,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with_app(|a| a.end_rail_drag(false));
+                with_app(|a| {
+                    a.end_rail_drag(false);
+                    if a.drag_divider.take().is_some() {
+                        a.relayout();
+                    }
+                });
                 if floating_from(hwnd) && lp.0 != hwnd.0 as isize {
                     float_end(None, false);
                 }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                with_app(|a| {
+                    a.sizing_window = msg == WM_ENTERSIZEMOVE;
+                    if !a.sizing_window {
+                        a.on_size_pub();
+                    }
+                });
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_SIZING => {
@@ -1351,7 +1380,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::handoff::WM_APP_HANDOFF => {
                 let adopted = with_app(|app| app.adopt_handoffs()).unwrap_or(0);
                 if adopted > 0 && with_app(|a| a.handoff_dump.is_none()).unwrap_or(true) {
-                    if crate::tray::is_shown() {
+                    if crate::tray::is_shown(hwnd) {
                         crate::tray::restore(hwnd);
                     }
                     if IsIconic(hwnd).as_bool() {
@@ -1382,6 +1411,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => (TIMER_WORK, 10),
                 };
                 SetTimer(Some(hwnd), id, delay, None);
+                LRESULT(0)
+            }
+            SESSION_CHANGED => {
+                with_app(|a| a.schedule_save());
                 LRESULT(0)
             }
             WATCH_FAILED => {
@@ -1464,6 +1497,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     return;
                                 }
                                 app.release_target();
+                                app.renderer.release_idle_layouts();
                                 // The D2D factory can retain the D3D device after the last
                                 // target is released. Retire it only for dormant windows.
                                 if let Ok(factory) = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) {
@@ -1677,27 +1711,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let confirmed = lp.0 == 1;
                 let proceed = with_app(|app| {
-                    if confirmed || !app.settings.confirm_close_all_tabs {
-                        return true;
+                    // Ordinary close and automatic startup must agree about recovery.
+                    // Closing a tab or split explicitly still has its own confirmation.
+                    if !confirmed && !app.resumes_on_launch() && app.settings.confirm_close_all_tabs {
+                        let running = app.panes.values().filter(|p| p.exited.is_none()).count();
+                        if running > 1 {
+                            app.overlay = Overlay::Confirm {
+                                message: format!("Close the window and its {running} running panes?"),
+                                yes: Cmd::CloseWindowNow,
+                            };
+                            app.invalidate();
+                            return false;
+                        }
                     }
-                    let running = app.panes.values().filter(|p| p.exited.is_none()).count();
-                    if running > 1 {
+                    if !TEST_MODE.get() && !app.checkpoint(true) && !confirmed {
                         app.overlay = Overlay::Confirm {
-                            message: format!("Close the window and its {running} running panes?"),
+                            message: "Could not save this layout. Close anyway and end the running shells?".into(),
                             yes: Cmd::CloseWindowNow,
                         };
                         app.invalidate();
-                        false
-                    } else {
-                        true
+                        return false;
                     }
-                })
-                .unwrap_or(true);
-                if proceed {
+                    true
+                });
+                // Never destroy a window whose state is borrowed by a nested message loop.
+                if proceed == Some(true) {
                     save_window_state(hwnd);
-                    if !TEST_MODE.with(|t| t.get()) {
-                        with_app(|a| a.checkpoint(true));
-                    }
                     let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
@@ -2162,6 +2201,9 @@ pub fn open_inner(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: 
         if !TEST_MODE.get() {
             with_app(|app| {
                 app.watch = crate::watch::Watch::start(hwnd).ok();
+                if app.settings.session_recovery && !app.recovery.off {
+                    app.claude_watch = crate::watch::Watch::claude(hwnd).ok();
+                }
                 if app.watch.is_none() {
                     app.toast("Settings watcher unavailable. Use Reload settings for external edits.");
                 }
@@ -2182,10 +2224,8 @@ pub fn open_inner(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: 
                 a.adopt_tab(d, 0);
                 return;
             }
-            let wants_session = first
-                && a.settings.restore_layout
-                && a.settings.session_recovery
-                && !a.recovery.off
+            let wants_session = (first || cli.forwarded_launch)
+                && a.resumes_on_launch()
                 && !cli.embedding
                 && cli.profile.is_none()
                 && cli.dir.is_none()
@@ -2193,6 +2233,8 @@ pub fn open_inner(cli: Cli, show: bool, loaded: (Settings, Vec<String>), extra: 
                 && !TEST_MODE.with(|t| t.get());
             let restored = if let Some(id) = &cli.restore {
                 a.recover(id)
+            } else if wants_session && !first {
+                crate::recovery::take_closed().is_some_and(|s| a.restore_session(&s))
             } else if wants_session {
                 crate::recovery::latest()
                     .or_else(|| crate::session::load_from(&crate::session::default_path()))

@@ -331,6 +331,26 @@ impl Terminal {
 
     // ---------------------------------------------------------------- public API
 
+    /// Carry displayed text into a fresh shell without replaying any control sequences.
+    pub fn inherit_history(&mut self, old: &Self) {
+        if (self.rows, self.cols) != (old.rows, old.cols) {
+            return;
+        }
+        self.main = old.main.clone();
+        self.graphemes.clone_from(&old.graphemes);
+        self.grapheme_index.clone_from(&old.grapheme_index);
+        self.links.clone_from(&old.links);
+        self.link_index.clone_from(&old.link_index);
+        self.main.scroll_up(0, self.rows - 1, self.rows, self.blank(), true);
+        if old.in_alt {
+            for y in 0..old.rows {
+                self.main.row_mut(y).clone_from(old.alt.row(y));
+            }
+            self.main.scroll_up(0, self.rows - 1, self.rows, self.blank(), true);
+        }
+        self.collect_tables();
+    }
+
     pub fn advance(&mut self, bytes: &[u8]) {
         if let Some(send) = &self.relay {
             send(bytes, false);
@@ -516,13 +536,17 @@ impl Terminal {
         if cols != self.cols {
             self.images.clear(); // reflow moves rows around: pictures would end up in the wrong place
         }
-        let anchor = (self.display_offset > 0 && self.cols == cols).then(|| self.view_row_id(0));
+        let mut anchor = (self.display_offset > 0 && !self.in_alt).then(|| self.view_row_id(0));
         let cursor = if self.in_alt {
             self.saved_main.map_or((0, 0, false), |s| (s.x, s.y, s.pending_wrap))
         } else {
             (self.cx, self.cy, self.pending_wrap)
         };
-        let (nx, ny, np) = self.main.resize_reflow(rows, cols, cursor);
+        let (nx, ny, np) = if anchor.is_some() {
+            self.main.resize_anchored(rows, cols, cursor, &mut anchor)
+        } else {
+            self.main.resize_reflow(rows, cols, cursor)
+        };
         if self.in_alt {
             if let Some(saved) = &mut self.saved_main {
                 saved.x = nx;

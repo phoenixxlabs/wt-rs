@@ -66,7 +66,7 @@ pub(crate) fn peer_pid(hwnd: HWND) -> Option<u32> {
 fn path(src: HWND, dst: HWND, side: &str) -> String {
     format!(r"\\.\pipe\wt-rs-drop-{VERSION}-{:x}-{:x}-{side}", src.0 as usize, dst.0 as usize)
 }
-fn server(path: &str, mode: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
+pub(super) fn server(path: &str, mode: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
     let name = crate::util::wide(path);
     unsafe {
         let h = CreateNamedPipeW(
@@ -86,7 +86,11 @@ fn server(path: &str, mode: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
     }
 }
 fn client(path: &str, write: bool, pid: u32) -> io::Result<File> {
-    let f = OpenOptions::new().write(write).read(!write).security_qos_flags(SECURITY_IDENTIFICATION.0).open(path)?;
+    open_peer(path, !write, write, pid)
+}
+
+pub(super) fn open_peer(path: &str, read: bool, write: bool, pid: u32) -> io::Result<File> {
+    let f = OpenOptions::new().write(write).read(read).security_qos_flags(SECURITY_IDENTIFICATION.0).open(path)?;
     let mut server = 0;
     unsafe {
         GetNamedPipeServerProcessId(handle(&f), &mut server).map_err(io::Error::other)?;
@@ -139,7 +143,7 @@ pub(crate) fn accept_drop(src: HWND, dst: HWND, at: usize) -> io::Result<()> {
                 if m.id != id {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                panes.push((m, receive::<Terminal>(&mut input)?));
+                panes.push((m, receive_terminal(&mut input)?));
             }
             Ok(Incoming { tab, panes, input, output })
         };
@@ -213,7 +217,7 @@ pub(crate) fn poll_drop(hwnd: HWND) {
             a.invalidate();
             return;
         }
-        bridge(input, BufWriter::new(output), rx, dest);
+        bridge(input, BufWriter::new(output), rx, dest, None);
         a.checkpoint(false);
         a.toast("Tab moved into this window");
     });
@@ -221,7 +225,7 @@ pub(crate) fn poll_drop(hwnd: HWND) {
 
 pub(crate) fn offer_drop(src: HWND, dst: HWND, point: LPARAM) -> io::Result<()> {
     let pid = peer_pid(dst).ok_or(io::ErrorKind::PermissionDenied)?;
-    let mut output = server(&path(src, dst, "out"), PIPE_ACCESS_OUTBOUND)?;
+    let output = server(&path(src, dst, "out"), PIPE_ACCESS_OUTBOUND)?;
     let input = server(&path(src, dst, "in"), PIPE_ACCESS_INBOUND)?;
     let mut ok = 0;
     unsafe {
@@ -241,36 +245,45 @@ pub(crate) fn offer_drop(src: HWND, dst: HWND, point: LPARAM) -> io::Result<()> 
         if a.tabs.len() != 1 || !a.can_detach(0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut wire = Vec::new();
-        send(&mut wire, &a.tabs[0])?;
+        // Borrow the frozen terminals while streaming. The old wire Vec held
+        // every pane's entire JSON history simultaneously.
         let mut guards = Vec::new();
         for id in a.tab_panes(0) {
             let p = &a.panes[&id];
-            send(&mut wire, &metadata(p))?;
-            let guard = p.term.lock().unwrap();
-            send(&mut wire, &*guard)?;
-            guards.push((p, guard));
+            guards.push((p, p.term.lock().unwrap()));
         }
-        // Retain a cancellation handle. Otherwise a late UI could acknowledge
-        // an abandoned transfer into a worker still waiting on the pipe.
-        let cancel = input.try_clone()?;
-        let (done, wait) = mpsc::sync_channel(0);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(input);
-            if output.write_all(&wire).is_ok() && matches!(receive(&mut reader),Ok(Control::Ready(v)) if v==VERSION) {
-                let _ = done.send((reader, output));
-            }
-        });
-        // Until acknowledgement, the original pane and parser are untouched.
-        let (mut reader, output) = wait.recv_timeout(Duration::from_secs(5)).map_err(|e| {
-            unsafe {
-                let _ = DisconnectNamedPipe(handle(&cancel));
-            }
-            io::Error::other(e)
+        let frames: Vec<_> = guards.iter().map(|(p, t)| (metadata(p), &**t)).collect();
+        let tab = &a.tabs[0];
+        let cancel_in = input.try_clone()?;
+        let cancel_out = output.try_clone()?;
+        let (mut reader, mut output) = thread::scope(|scope| -> io::Result<_> {
+            let (done, wait) = mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let mut reader = BufReader::new(input);
+                let mut writer = BufWriter::with_capacity(65536, output);
+                let stream = || -> io::Result<()> {
+                    send(&mut writer, tab)?;
+                    for (meta, term) in frames {
+                        send(&mut writer, &meta)?;
+                        send(&mut writer, term)?;
+                    }
+                    Ok(())
+                };
+                if stream().is_ok() && matches!(receive(&mut reader),Ok(Control::Ready(v)) if v==VERSION) {
+                    let _ = done.send((reader, writer));
+                }
+            });
+            // Until acknowledgement the source still owns the original tab.
+            wait.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle(&cancel_in));
+                    let _ = DisconnectNamedPipe(handle(&cancel_out));
+                }
+                io::Error::other(e)
+            })
         })?;
         let (tx, rx) = mpsc::sync_channel(64);
         thread::spawn(move || {
-            let mut output = BufWriter::new(output);
             for event in rx {
                 if send(&mut output, &event).is_err() {
                     break;
@@ -278,11 +291,14 @@ pub(crate) fn offer_drop(src: HWND, dst: HWND, point: LPARAM) -> io::Result<()> 
             }
         });
         for (p, mut term) in guards {
-            relay(p.id, &mut term, &p.notify, p.exited, &tx);
+            relay(p.id, matches!(p.connection, Connection::Remote(_)), &mut term, &p.notify, p.exited, &tx);
         }
         let mut panes = std::mem::take(&mut a.panes);
+        for pane in panes.values_mut() {
+            pane.find = None;
+        }
         a.recovery.discard();
-        let task = thread::spawn(move || serve_panes(&mut reader, &mut panes));
+        let task = thread::spawn(move || serve_panes(&mut reader, &mut panes, None));
         SERVING.with(|s| {
             let mut tasks = s.borrow_mut();
             tasks.retain(|t| !t.is_finished());
@@ -294,6 +310,9 @@ pub(crate) fn offer_drop(src: HWND, dst: HWND, point: LPARAM) -> io::Result<()> 
 }
 
 // The last UI may close before the terminal it has passed on.
+pub(super) fn serving() -> bool {
+    SERVING.with(|tasks| tasks.borrow().iter().any(|t| !t.is_finished()))
+}
 pub(crate) fn finish_drops() {
     for t in SERVING.take() {
         let _ = t.join();

@@ -233,7 +233,7 @@ impl App {
                 ));
                 r.push(Row::new(
                     "Restore tabs on launch",
-                    "Resume the latest closed window on startup when automatic recovery is enabled.",
+                    "With recovery on, closing ends shells without asking. Reopen the layout with fresh shells on launch.",
                     "restoreLayout",
                     on_off(s.restore_layout),
                 ));

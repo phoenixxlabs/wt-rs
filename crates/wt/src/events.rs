@@ -158,13 +158,19 @@ impl App {
             return true;
         }
 
-        // A dead pane: any key closes it.
+        // Keep the transcript available for scrolling and copying after exit.
         if let Some(p) = self.focus_pane() {
             if p.exited.is_some() {
                 let id = p.id;
-                self.swallow_char = true;
-                self.close_pane(id);
-                return true;
+                if !mods.ctrl && !mods.alt && !mods.shift && matches!(VIRTUAL_KEY(vk), VK_RETURN | VK_ESCAPE) {
+                    self.swallow_char = true;
+                    if vk == VK_RETURN.0 {
+                        self.restart_exited(id);
+                    } else {
+                        self.close_pane(id);
+                    }
+                    return true;
+                }
             }
         }
 
@@ -1478,6 +1484,7 @@ impl App {
                 return;
             }
             if self.drag_divider.take().is_some() {
+                self.relayout();
                 return;
             }
         }

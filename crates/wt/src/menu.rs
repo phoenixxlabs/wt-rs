@@ -264,7 +264,7 @@ impl App {
         for (i, it) in items.iter().enumerate() {
             let r = l.rows[i];
             let tile = matches!(it.cmd, Some(Cmd::RenameTabAt(_) | Cmd::TabColorMenu(_) | Cmd::DuplicateTabAt(_)));
-            let close = matches!(it.cmd, Some(Cmd::CloseTabAt(_) | Cmd::CloseOthersExcept(_)));
+            let close = matches!(it.cmd, Some(Cmd::CloseTabAt(_) | Cmd::CloseOthersExcept(_) | Cmd::CloseSelected(_)));
             let fg = if close { danger } else { ch.fg };
             if matches!(it.cmd, Some(Cmd::CloseTabAt(_))) {
                 t.fill_rect_a(Rect::new(p.x + 14. * s, r.y - 5. * s, p.w - 28. * s, s), ch.fg, 0.13);

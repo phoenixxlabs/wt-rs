@@ -16,6 +16,7 @@ pub struct Row {
 pub struct Panel {
     pub pending_visit: Option<(u32, std::time::Instant)>,
     pub groups: bool,
+    recent: bool,
     title: &'static str,
     context: String,
     pub rows: Vec<Row>,
@@ -45,6 +46,7 @@ impl Panel {
         Self {
             pending_visit: None,
             groups: true,
+            recent: false,
             title: "Session groups",
             context,
             rows: vec![],
@@ -54,6 +56,20 @@ impl Panel {
             first: 0,
         }
     }
+    pub fn recent(deleting: bool) -> Self {
+        let context = if deleting {
+            "Choose an entry to permanently remove from this device"
+        } else {
+            "Restore a layout in this window. Closed connections stay disconnected."
+        };
+        Self {
+            groups: false,
+            recent: true,
+            title: if deleting { "Remove from Recently Closed" } else { "Recently Closed" },
+            ..Self::groups(context.into())
+        }
+    }
+
     pub fn saved(deleting: bool, auto: bool) -> Self {
         let context = if deleting {
             "Choose a session to review before deleting"
@@ -184,7 +200,11 @@ impl Panel {
             } else if self.groups {
                 "Open tabs & groups"
             } else {
-                "Recent sessions"
+                if self.recent {
+                    "Recently closed"
+                } else {
+                    "Named sessions"
+                }
             };
             f.text(
                 t,
@@ -200,7 +220,11 @@ impl Panel {
             } else if self.groups {
                 "No open terminal tabs"
             } else {
-                "Save your first session to see it here"
+                if self.recent {
+                    "No recently closed tabs or windows"
+                } else {
+                    "Save your first session to see it here"
+                }
             };
             f.centered(t, empty, &f.ui, l.list, color(ch.fg_dim));
         }

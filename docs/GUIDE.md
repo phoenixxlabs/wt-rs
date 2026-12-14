@@ -13,6 +13,47 @@ Finish any open settings edit or dialog to let the switch proceed. The
 previous process hosts existing shells until those panes close. Leave it
 running. Windows from 0.1.0 keep working and pick up the update next launch.
 
+### Retire replaced sessions
+
+For a normal live update, leave all shells and hosts running. If you manually
+reopened sessions elsewhere, verify the replacements first. In the old window,
+Ctrl-click the replaced tabs, right-click one and choose **Close selected tabs**.
+Confirm the selection. This ends the selected processes, including split panes.
+With recovery enabled, wt-rs saves the surviving layout first. If every tab is
+moving, close the old window normally. Avoid ending individual processes in
+Task Manager or PowerShell, which can leave exit messages in the old window.
+
+If a shell exits unexpectedly, its transcript stays available under the default
+close setting. Press Enter to start the current profile again or Escape to
+dismiss the pane. Restarting starts a fresh shell and cannot resume a running job.
+
+### Return to running sessions
+
+To keep exact state across all programs, right-click empty space on the tab
+bar or open **Saved sessions**, choose **Keep sessions running in tray** and
+confirm. This leaves jobs and network connections running. Open wt-rs again
+without arguments or click its tray icon to return to the same processes,
+scrollback and unsent input. A reboot, sign-out or full exit ends this state.
+
+Closing the window still exits. Restoring a layout after exit opens fresh
+shells. wt-rs asks before launching saved SSH or custom command profiles.
+Declining opens a local Command Prompt. Commands typed into a shell are never
+replayed, including SSH commands. Shell startup scripts remain under the
+shell's control.
+
+### Claude Code conversations
+
+On Windows, wt-rs checks Claude Code's interactive session records when
+saving a layout. A pane with one matching conversation stores its ID and
+local project directory in the encrypted layout. **Saved sessions** marks
+these entries **with Claude**. Restore uses the installed Claude CLI with
+the exact ID and skips conversations already running. No prompt, permission
+flags or shell command line is saved. A missing CLI or project falls back to
+the profile. Keep the original Claude transcript on this account.
+
+Older saves without a conversation ID open fresh shells. To restore into a
+single running window from the command line, use `wt.exe --restore-here name`.
+
 ## Shell profiles
 
 Right-click empty space on the tab bar and hover over **New tab with profile**.
@@ -169,6 +210,23 @@ The following example assumes cmd-rs is installed under Local AppData or on PATH
 
 ### Session recovery
 
+Open **Recently Closed** from the arrow beside **+**, the tab bar context
+menu or **Ctrl+Shift+P**. Selecting an entry restores its layout in the
+current window. Closing a split by itself saves it as a single tab. Tabs
+closed together are one entry. Individual tabs are never used for automatic
+startup. Turn off automatic recovery to stop recording new entries.
+
+To permanently remove one local entry, choose **Remove an entry**, select
+it and confirm. This deletes that encrypted layout, including its place
+in the window relaunch queue. It does not delete separate named saves,
+application transcripts or files in the project.
+
+Closing a pane ends its attached SSH client. History contains no live
+connection, terminal input or SSH credentials. An SSH profile requires new
+consent when restored. An SSH command typed at a shell is not replayed.
+Keeping a window running in the tray is different from closing it and
+leaves connections active.
+
 Use **Saved sessions** in the arrow menu beside **+**, or search for **Sessions**
 in **Ctrl+Shift+P**. Choose **Save current session** and enter a name such as
 `PhoenixxLabs`. Select that name later to append its tabs to your window.
@@ -186,12 +244,23 @@ work in them. Search by name, age or tab count. To remove a save, choose
 Automatic recovery is enabled by default. A changed window is checkpointed
 after changes settle and again on close. Active windows are excluded from
 the list. After a crash the last completed checkpoint becomes available.
-Cleanup retains 12 closed windows. Named saves remain until deleted. Names
+Cleanup retains up to 12 closed windows and 12 tab or pane entries separately. Named saves remain until deleted. Names
 use 1 to 32 ASCII letters, digits, hyphens or underscores, ignore case and
 cannot start with `auto-`. Existing saves are never overwritten.
 
-Turn on **Restore tabs on launch** to resume automatically on an ordinary
-first launch. The default is a fresh window. A legacy `session.json` can
+**Restore tabs on launch** and **Automatic session recovery** are on by
+default. With both enabled, X, Alt+F4 and Quit save the layout and end the
+shells without a confirmation. If the save fails you can cancel and retry.
+A normal start opens fresh shells with the saved profiles,
+local folders, titles, groups, colours, split layout and focus. Running jobs,
+scrollback and unsaved input end with the old shells. An explicit command,
+profile or starting directory takes priority over automatic restore.
+If another window is still open, launching wt-rs again reopens the most
+recent window closed in that process, once per closure. **New window**
+always starts fresh.
+
+Disable **Restore tabs on launch** to start fresh and keep the multiple-pane
+close warning when confirmation is enabled. A legacy `session.json` can
 still be read if no closed window is available. New recovery files use
 Windows user protection (DPAPI) under `%LOCALAPPDATA%\wt-rs\recovery`.
 Names and timestamps remain visible. Keep secrets out of save names.

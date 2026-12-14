@@ -308,6 +308,30 @@ fn reflow_keeps_cursor_on_same_logical_position() {
 }
 
 #[test]
+fn conversation_stays_anchored_during_resize() {
+    let mut t = term(5, 30);
+    for i in 0..30 {
+        t.advance(format!("line{i:02} message content\r\n").as_bytes());
+    }
+    t.scroll_view(14);
+    let before = line(&t, 0);
+    for cols in [12, 38, 15, 30] {
+        t.resize(5, cols);
+        assert!(line(&t, 0).starts_with(&before[..6]));
+    }
+    assert_eq!(line(&t, 0), before);
+}
+
+#[test]
+fn pending_wrap_on_wide_character_keeps_input_position() {
+    let mut t = term(4, 6);
+    t.advance("abcd\u{4e16}".as_bytes());
+    t.resize(4, 20);
+    t.advance(b"!");
+    assert_eq!(line(&t, 0), "abcd\u{4e16}!");
+}
+
+#[test]
 fn height_only_resize_pulls_history() {
     let mut t = term(2, 6);
     t.advance(b"1\r\n2\r\n3\r\n4");

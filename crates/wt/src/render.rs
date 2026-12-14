@@ -802,6 +802,11 @@ impl Renderer {
 
     /// These bitmaps belong to a particular Direct2D target. Keeping them
     /// across recreation pins the previous target and can reuse stale handles.
+    pub fn release_idle_layouts(&self) {
+        self.layout_cache.take();
+        self.ui_layouts.take();
+    }
+
     pub fn clear_target_caches(&self) {
         self.bg_cache.borrow_mut().clear();
         self.img_cache.borrow_mut().clear();

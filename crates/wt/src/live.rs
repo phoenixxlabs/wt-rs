@@ -44,6 +44,10 @@ struct Window {
     fullscreen: bool,
     #[serde(default)]
     recovery_off: bool,
+    #[serde(default)]
+    reusable: bool,
+    #[serde(default)]
+    folded: std::collections::HashSet<String>,
     tabs: Vec<Tab>,
     active: usize,
     next: u32,
@@ -56,8 +60,12 @@ struct Meta {
     eff: EffectiveProfile,
     session: String,
     #[serde(default)]
+    shell_pid: u32,
+    #[serde(default)]
     launch_dir: Option<String>,
     exited: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_exit: Option<u32>,
     selection: Option<Selection>,
     #[serde(default)]
     auto_copied: bool,
@@ -72,14 +80,20 @@ enum Control {
     Break(u32),
     Size(u32, u16, u16),
     Close(u32),
+    Pause,
+    Resume,
 }
 #[derive(Serialize, Deserialize)]
 enum Event {
     Go,
+    Paused,
+    #[serde(skip)]
+    Fence(mpsc::Receiver<()>),
     Data(u32, bool, Vec<u8>),
     Exit(u32, u32),
 }
 
+mod reuse;
 mod transfer;
 pub(crate) use transfer::{accept_drop, finish_drops, offer_drop, peer_pid, pending, poll_drop};
 type Destinations = HashMap<u32, (u32, std::sync::Weak<Mutex<Terminal>>, std::sync::Weak<Notify>)>;
@@ -88,8 +102,10 @@ fn metadata(p: &Pane) -> Meta {
         id: p.id,
         eff: p.eff.clone(),
         session: p.session_guid.clone(),
+        shell_pid: p.shell_pid,
         launch_dir: p.launch_dir.clone(),
         exited: p.exited,
+        pending_exit: None,
         selection: p.selection,
         auto_copied: p.auto_copied,
         find: p.find.as_ref().map(|f| (f.query.clone(), f.case_sensitive, f.current)),
@@ -97,12 +113,19 @@ fn metadata(p: &Pane) -> Meta {
         unread: p.unread_output,
     }
 }
-fn relay(id: u32, term: &mut Terminal, notify: &Notify, exited: Option<u32>, tx: &mpsc::SyncSender<Event>) {
+fn relay(id: u32, remote: bool, term: &mut Terminal, notify: &Notify, exited: Option<u32>, tx: &mpsc::SyncSender<Event>) {
+    // A local console still needs its emulation state for terminal replies.
+    // A remote pane only forwards bytes once its new owner has acknowledged.
+    if remote {
+        *term = Terminal::new(1, 1, 0, Default::default());
+    } else {
+        term.main.clear_scrollback();
+        term.set_max_scrollback(0);
+    }
     let out = tx.clone();
     term.relay = Some(Box::new(move |data, primary| {
         let _ = out.send(Event::Data(id, primary, data.to_vec()));
     }));
-    term.set_max_scrollback(0);
     notify.pending.store(true, Ordering::Release);
     let mut exit = notify.exit.lock().unwrap();
     let output = Output(tx.clone());
@@ -111,11 +134,23 @@ fn relay(id: u32, term: &mut Terminal, notify: &Notify, exited: Option<u32>, tx:
     }
     exit.1 = Some(output);
 }
-fn serve_panes(reader: &mut impl io::BufRead, panes: &mut HashMap<u32, Pane>) {
+fn serve_panes(reader: &mut impl io::BufRead, panes: &mut HashMap<u32, Pane>, events: Option<mpsc::SyncSender<Event>>) {
+    let mut paused = None;
     while !panes.is_empty() {
         let Ok(msg) = receive(reader) else { break };
         match msg {
             Control::Ready(_) => break,
+            Control::Pause => {
+                let Some(events) = &events else { break };
+                let (tx, rx) = mpsc::channel();
+                if paused.is_some() || events.send(Event::Fence(rx)).is_err() {
+                    break;
+                }
+                paused = Some(tx);
+            }
+            Control::Resume => {
+                paused.take();
+            }
             Control::Input(id, data) => {
                 if let Some(p) = panes.get(&id) {
                     p.write(&data)
@@ -128,7 +163,11 @@ fn serve_panes(reader: &mut impl io::BufRead, panes: &mut HashMap<u32, Pane>) {
             }
             Control::Size(id, r, c) => {
                 if let Some(p) = panes.get_mut(&id) {
-                    p.resize(r.into(), c.into())
+                    if matches!(p.connection, Connection::Remote(_)) {
+                        p.connection.resize(r, c);
+                    } else {
+                        p.resize(r.into(), c.into());
+                    }
                 }
             }
             Control::Close(id) => {
@@ -146,7 +185,7 @@ fn remote_pane(m: Meta, term: Terminal, id: u32, h: HWND, tx: &mpsc::Sender<Cont
     Pane {
         id,
         term,
-        connection: Connection::Remote(Remote(m.id, tx.clone())),
+        connection: Connection::Remote(Remote(m.id, tx.clone(), true)),
         eff: m.eff,
         exited: m.exited,
         selection: m.selection,
@@ -173,6 +212,7 @@ fn remote_pane(m: Meta, term: Terminal, id: u32, h: HWND, tx: &mpsc::Sender<Cont
         cols,
         rows,
         session_guid: m.session,
+        shell_pid: m.shell_pid,
         launch_dir: m.launch_dir,
         notify,
     }
@@ -182,6 +222,7 @@ fn bridge(
     mut output: impl Write + Send + 'static,
     rx: mpsc::Receiver<Control>,
     destinations: Destinations,
+    pause: Option<reuse::Acknowledgement>,
 ) {
     std::thread::spawn(move || {
         for msg in rx {
@@ -193,11 +234,28 @@ fn bridge(
     std::thread::spawn(move || {
         while let Ok(event) = receive(&mut input) {
             match event {
-                Event::Go => break,
+                Event::Go | Event::Fence(_) => break,
+                Event::Paused => {
+                    if !pause.as_ref().is_some_and(reuse::acknowledge) {
+                        break;
+                    }
+                }
                 Event::Data(id, primary, data) => {
-                    if let Some((_, term, notify)) = destinations.get(&id) {
+                    if let Some((local, term, notify)) = destinations.get(&id) {
                         if let Some(t) = term.upgrade() {
                             let mut t = t.lock().unwrap();
+                            if t.relay.is_some() {
+                                // Forward the existing allocation. The outgoing id
+                                // may differ after a cross-process tab move.
+                                drop(t);
+                                if let Some(n) = notify.upgrade() {
+                                    let output = n.exit.lock().unwrap().1.clone();
+                                    if let Some(out) = output {
+                                        let _ = out.0.send(Event::Data(*local, primary, data));
+                                    }
+                                }
+                                continue;
+                            }
                             if primary {
                                 t.advance_primary(&data)
                             } else {
@@ -226,6 +284,18 @@ fn send(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     w.write_all(b"\n")?;
     w.flush()
 }
+// Snapshot frames can be much larger than the terminal itself. Parse the
+// object from the buffered stream, keeping the existing wire cap and delimiter.
+fn receive_terminal(r: &mut impl io::BufRead) -> io::Result<Terminal> {
+    let mut frame = r.take(256 << 20);
+    let term = Terminal::deserialize(&mut serde_json::Deserializer::from_reader(&mut frame))?;
+    let mut end = [0u8; 1];
+    frame.read_exact(&mut end)?;
+    if end[0] != b'\n' {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(term)
+}
 fn receive<T: serde::de::DeserializeOwned>(r: &mut impl io::BufRead) -> io::Result<T> {
     let mut buf = Vec::new();
     io::BufRead::read_until(&mut r.take(256 << 20), b'\n', &mut buf)?;
@@ -247,10 +317,12 @@ pub enum Connection {
     Local(Pty),
     Remote(Remote),
 }
-pub struct Remote(u32, mpsc::Sender<Control>);
+pub struct Remote(u32, mpsc::Sender<Control>, bool);
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.1.send(Control::Close(self.0));
+        if self.2 {
+            let _ = self.1.send(Control::Close(self.0));
+        }
     }
 }
 impl Connection {
@@ -281,6 +353,7 @@ impl Connection {
 }
 
 struct Broker {
+    events: mpsc::SyncSender<Event>,
     reader: BufReader<ChildStdout>,
     panes: HashMap<u32, Pane>,
 }
@@ -316,6 +389,7 @@ pub fn poll(version: String) -> bool {
                 || a.tabs.is_empty()
                 || a.drag_tab.is_some()
                 || a.rail_drag.is_some()
+                || a.sizing_window
                 || a.drag_divider.is_some()
                 || a.settings_ui.edit.is_some()
                 || a.settings_ui.capture.is_some()
@@ -337,6 +411,17 @@ pub fn poll(version: String) -> bool {
     false
 }
 
+fn watch_child(mut child: std::process::Child) -> mpsc::Sender<()> {
+    let (done, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(25)).is_err() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    });
+    done
+}
+
 fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
     let mut windows = Vec::new();
     let mut sources = Vec::new();
@@ -354,6 +439,8 @@ fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
                 hidden: unsafe { !IsWindowVisible(h).as_bool() },
                 fullscreen: a.fullscreen,
                 recovery_off: a.recovery.off,
+                reusable: true,
+                folded: a.folded.clone(),
                 tabs: a.tabs.clone(),
                 active: a.active,
                 next: a.next_tab,
@@ -362,7 +449,7 @@ fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
                     .panes
                     .values()
                     .map(|p| {
-                        sources.push((p.id, p.term.clone(), p.notify.clone(), p.exited));
+                        sources.push((p.id, p.term.clone(), p.notify.clone(), p.exited, matches!(p.connection, Connection::Remote(_))));
                         metadata(p)
                     })
                     .collect(),
@@ -370,21 +457,26 @@ fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
             .ok_or(io::ErrorKind::Interrupted)?,
         );
     }
+    if reuse::eligible(&windows) {
+        reuse::replace(path, version, &mut windows, handles)?;
+        crate::handoff::revoke();
+        for &h in handles {
+            wnd::with_app_of(h, |a| a.recovery.discard());
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+        return Ok(());
+    }
     let mut child =
         Command::new(path).arg("--resume-live-v1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut writer = BufWriter::new(child.stdin.take().unwrap());
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let (done, wait) = mpsc::channel();
-    std::thread::spawn(move || {
-        if wait.recv_timeout(Duration::from_secs(25)).is_err() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-    });
+    let done = watch_child(child);
     // Freeze each parser at a byte boundary until its successor is ready.
     let mut guards = Vec::new();
     send(&mut writer, &windows)?;
-    for (_, term, _, _) in &sources {
+    for (_, term, _, _, _) in &sources {
         let guard = term.lock().unwrap();
         send(&mut writer, &*guard)?;
         guards.push(guard);
@@ -397,14 +489,23 @@ fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<Event>(64);
     std::thread::spawn(move || {
         for event in rx {
+            if let Event::Fence(release) = event {
+                if send(&mut writer, &Event::Paused).is_err() {
+                    break;
+                }
+                // Nothing may follow the acknowledgement until the new reader
+                // owns the stream. In particular, BufReader cannot read ahead.
+                let _ = release.recv();
+                continue;
+            }
             if send(&mut writer, &event).is_err() {
                 break;
             }
         }
     });
-    for ((id, _, notify, exited), mut term) in sources.iter().zip(guards) {
+    for ((id, _, notify, exited, remote), mut term) in sources.iter().zip(guards) {
         let id = *id;
-        relay(id, &mut term, notify, *exited, &tx);
+        relay(id, *remote, &mut term, notify, *exited, &tx);
     }
     let mut panes = HashMap::new();
     crate::handoff::revoke();
@@ -412,19 +513,22 @@ fn upgrade(path: &PathBuf, version: &str, handles: &[HWND]) -> io::Result<()> {
         wnd::with_app_of(h, |a| {
             a.watch.take();
             a.recovery.discard();
-            panes.extend(a.panes.drain())
+            panes.extend(a.panes.drain().map(|(id, mut pane)| {
+                pane.find = None;
+                (id, pane)
+            }))
         });
         unsafe {
             let _ = DestroyWindow(h);
         }
     }
-    BROKER.set(Some(Broker { reader, panes }));
+    BROKER.set(Some(Broker { reader, panes, events: tx }));
     Ok(())
 }
 
 pub fn serve() {
-    let Some(Broker { mut reader, mut panes }) = BROKER.take() else { return };
-    serve_panes(&mut reader, &mut panes);
+    let Some(Broker { mut reader, mut panes, events }) = BROKER.take() else { return };
+    serve_panes(&mut reader, &mut panes, Some(events));
 }
 
 // Report the protocol stage, never session contents or error strings
@@ -463,14 +567,21 @@ fn scroll_report(ready: &[(HWND, u32, bool, bool, bool)]) {
     let _ = wt_config::atomic_write(&dir.join("scroll-report.status"), report.as_bytes());
 }
 
-pub fn resume() -> io::Result<i32> {
+pub fn resume(parent: Option<u32>) -> io::Result<i32> {
     watch();
-    let mut input = BufReader::new(io::stdin());
+    let inherited = parent.map(reuse::incoming).transpose()?;
+    let reader: Box<dyn Read + Send> = match &inherited {
+        Some(pipe) => Box::new(pipe.try_clone()?),
+        None => Box::new(io::stdin()),
+    };
+    let mut input = BufReader::new(reader);
     handoff_status("receiving layout");
     let windows: Vec<Window> = receive(&mut input)?;
+    let reusable = windows.first().is_some_and(|w| w.reusable);
     let (tx, rx) = mpsc::channel::<Control>();
     let mut destinations = HashMap::new();
     let mut ready = Vec::new();
+    let mut pending_exits = Vec::new();
     for w in windows {
         let mut extra = wnd::Extra { place: Some(w.position), ..Default::default() };
         handoff_status("opening window");
@@ -478,7 +589,7 @@ pub fn resume() -> io::Result<i32> {
         let mut panes = HashMap::new();
         for m in w.panes {
             handoff_status("receiving pane");
-            let term: Terminal = receive(&mut input).inspect_err(|err| {
+            let term = receive_terminal(&mut input).inspect_err(|err| {
                 if let Some(json) = err.get_ref().and_then(|e| e.downcast_ref::<serde_json::Error>()) {
                     handoff_status(&format!("pane {:?} at {}", json.classify(), json.column()));
                 } else {
@@ -486,6 +597,9 @@ pub fn resume() -> io::Result<i32> {
                 }
             })?;
             let id = m.id;
+            if let Some(code) = m.pending_exit.filter(|_| m.exited.is_none()) {
+                pending_exits.push((h, id, code));
+            }
             NEXT.fetch_max(id + 1, Ordering::Relaxed);
             panes.insert(id, remote_pane(m, term, id, h, &tx, &mut destinations));
         }
@@ -493,6 +607,7 @@ pub fn resume() -> io::Result<i32> {
             a.recovery.off = w.recovery_off || crate::recovery::disabled();
             a.panes = panes;
             a.tabs = w.tabs;
+            a.folded = w.folded;
             a.active = w.active;
             a.next_tab = w.next;
             if w.find {
@@ -505,21 +620,42 @@ pub fn resume() -> io::Result<i32> {
         .ok_or(io::ErrorKind::Interrupted)?;
         ready.push((h, w.show, w.foreground, w.hidden, w.fullscreen));
     }
-    let mut output = BufWriter::new(io::stdout());
+    let writer: Box<dyn Write + Send> = match inherited {
+        Some(pipe) => Box::new(pipe),
+        None => Box::new(io::stdout()),
+    };
+    let mut output = BufWriter::new(writer);
     handoff_status("ready");
     send(&mut output, &Control::Ready(VERSION.into()))?;
     if !matches!(receive(&mut input)?, Event::Go) {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let pause = reusable.then(|| reuse::register(tx, &destinations));
+    if parent.is_some() {
+        drop(input);
+        drop(output);
+        let mut output = BufWriter::new(io::stdout());
+        send(&mut output, &Control::Resume)?;
+        bridge(BufReader::new(io::stdin()), output, rx, destinations, pause);
+    } else {
+        bridge(input, output, rx, destinations, pause);
+    }
     handoff_status("connected");
-    drop(tx);
-    bridge(input, output, rx, destinations);
     wnd::create_hub();
     if let Some(&(h, ..)) = ready.first() {
         crate::handoff::set_target_window(h);
         crate::handoff::register();
     }
     scroll_report(&ready);
+    // Deliver exits that raced the pause through the usual closeOnExit path
+    // only once the replacement has committed to owning these windows.
+    for (h, id, code) in pending_exits {
+        wnd::with_app_of(h, |a| {
+            if let Some(p) = a.panes.get(&id) {
+                p.notify.exited(id, code);
+            }
+        });
+    }
     for (h, show, foreground, hidden, fullscreen) in ready {
         unsafe {
             if hidden {
@@ -561,12 +697,55 @@ mod tests {
         old.advance(b"one\r\ntwo\r\nthree\r\nfour\x1b[31");
         let mut wire = Vec::new();
         send(&mut wire, &old).unwrap();
-        let mut new: Terminal = receive(&mut wire.as_slice()).unwrap();
+        let mut new = receive_terminal(&mut wire.as_slice()).unwrap();
         assert_eq!(new.scrollback_len(), 1);
         for term in [&mut old, &mut new] {
             term.advance(b"m!\x1b[0m")
         }
         assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::to_value(&new).unwrap());
+    }
+
+    #[test]
+    fn streaming_snapshot_preserves_sharing_and_frame_boundaries() {
+        let mut t = Terminal::new(20, 96, 1024, Default::default());
+        t.advance(b"ready");
+        let mut wire = vec![];
+        send(&mut wire, &t).unwrap();
+        for i in 0..1200 {
+            t.advance(format!("\x1b[31mjob {i:05} running\x1b[0m \x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\\r\n").as_bytes());
+        }
+        send(&mut wire, &t).unwrap();
+        send(&mut wire, &Event::Go).unwrap();
+        let mut reader = BufReader::with_capacity(73, wire.as_slice());
+        let blank = receive_terminal(&mut reader).unwrap();
+        assert!(std::ptr::eq(blank.main.row(1), blank.main.row(19)));
+        let restored = receive_terminal(&mut reader).unwrap();
+        assert_eq!(serde_json::to_vec(&t).unwrap(), serde_json::to_vec(&restored).unwrap());
+        assert!(matches!(receive(&mut reader), Ok(Event::Go)));
+        assert!(receive_terminal(&mut &wire[..25]).is_err());
+    }
+
+    #[test]
+    fn forward_only_host_releases_history_and_keeps_wire_ids() {
+        let mut t = Terminal::new(4, 20, 200, Default::default());
+        for _ in 0..300 {
+            t.advance(b"prompt\r\n");
+        }
+        let term = Arc::new(Mutex::new(t));
+        let notify = Notify::new();
+        let mut dest = Destinations::new();
+        dest.insert(7, (99, Arc::downgrade(&term), Arc::downgrade(&notify)));
+        let (tx, rx) = mpsc::sync_channel(4);
+        relay(99, true, &mut term.lock().unwrap(), &notify, None, &tx);
+        let mut wire = Vec::new();
+        send(&mut wire, &Event::Data(7, true, b"primary".to_vec())).unwrap();
+        send(&mut wire, &Event::Exit(7, 17)).unwrap();
+        bridge(io::Cursor::new(wire), io::sink(), mpsc::channel().1, dest, None);
+        let timeout = Duration::from_secs(2);
+        assert!(matches!(rx.recv_timeout(timeout),Ok(Event::Data(99,true,data)) if data==b"primary"));
+        assert!(matches!(rx.recv_timeout(timeout), Ok(Event::Exit(99, 17))));
+        let t = term.lock().unwrap();
+        assert_eq!((t.rows, t.cols, t.scrollback_len()), (1, 1, 0));
     }
 
     #[test]
