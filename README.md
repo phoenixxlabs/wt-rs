@@ -18,6 +18,10 @@ Run PowerShell, Command Prompt,
 Drag a tab into a new window, split it into panes or zoom in on one command.
 DirectWrite draws the text. The terminal also displays Sixel and Kitty graphics.
 
+<p align="center">
+  <a href="docs/images/split-panes.png"><img src="docs/images/split-panes.png" width="960" alt="PowerShell listing a project beside cmd-rs inspecting its build log, with three named tabs open"></a>
+</p>
+
 [User guide](docs/GUIDE.md) | [Source map](docs/ARCHITECTURE.md) | [Release guide](docs/RELEASE.md) | [Changes](CHANGELOG.md)
 
 ## Licensing
@@ -60,6 +64,12 @@ Press **Ctrl+Shift+P** for the command palette or **Ctrl+Shift+,** for settings.
 Use **Alt+Shift+D** to split the current tab. With automatic recovery and
 `restoreLayout` enabled (the defaults), closing the window ends its shells
 without prompting. A normal launch reopens the last layout with fresh shells.
+
+Choose **Layout** to move the tabs to the top, left, right or bottom of the window.
+
+<p align="center">
+  <a href="docs/images/tab-layout.png"><img src="docs/images/tab-layout.png" width="960" alt="The Layout menu showing four tab positions and the Always show tabs switch"></a>
+</p>
 
 ## Resume a window
 
