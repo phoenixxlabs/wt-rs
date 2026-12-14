@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.25
 
 - Move tabs to any window edge with **Layout** or Ctrl+Shift+L, resize the
   sidebar and hover over a tab to read its full title.
